@@ -1,0 +1,748 @@
+# Carbide (`carbide`) — Architecture & Design Document
+
+## 1. Overview & Core Philosophy
+
+**Carbide** (CLI: `carbide`, file extension: `.cb`) is a high-performance, statically typed functional language and Virtual Machine designed specifically for **Strongly Typed Genetic Programming (STGP)** and high-speed **Game AI runtime deployment**.
+
+Carbide combines S-expression syntax, an explicit FP type system (Sum & Product Algebraic Data Types), persistent immutable data structures, and an indexed Bytecode VM. The S-expression syntax was chosen because it is simple to parse and execute; Carbide does not aim to be a Lisp dialect.
+
+Carbide is first a **standalone language environment**: `.cb` programs are checked and run from the command line (§7). Genetic programming and game engine embedding build on the same language core.
+
+```mermaid
+flowchart LR
+    subgraph Phase 1: Genetic Programming Evolution Run
+        Seed[Seed AST / Generator] --> Pop[In-Memory Population]
+        Pop --> Crossover["Type-Safe AST Crossover & Mutation<br/>(O(1) TypeId Matching)"]
+        Crossover --> Compile["Linear AST -> Bytecode Compiler<br/>(< 1 microsec / tree)"]
+        Compile --> ParallelVM["Parallel Rayon VM Evaluation<br/>(Gas Step Limits, Send + Sync)"]
+        ParallelVM --> Fitness[Fitness Evaluation Loop]
+        Fitness -->|Next Gen| Crossover
+    end
+    
+    subgraph Phase 2: Champion Deployment
+        Fitness -->|Champion Evolved| Champion[Champion AST]
+        Champion --> Export["AstFormatter -> Champion.cb Source"]
+        Champion --> Embed["Embed Bytecode VM -> Game Engine Loop"]
+    end
+```
+
+### Core Design Principles
+
+1. **VM Runtime Speed Priority**: Compile-time work is paid once; VM execution is paid on every loop iteration. All dynamic type-checking, string lookups, and environment resolution are 100% eliminated before execution starts.
+2. **Type-Safe Genetic Operations**: Every AST node carries a 32-bit `TypeId` tag. Subtree crossover and mutation operate on $O(1)$ type matching, ensuring 100% of generated offspring are syntactically and semantically valid.
+3. **In-Memory Programmatic ASTs**: Genetic operations operate directly on flat array-indexed AST nodes (`Vec<AstNode>`). Text parsing (`Text -> AST`) occurs only when loading or exporting `.cb` source files.
+4. **Bounded & Safe Execution**: Programs cannot recurse (for now), so every program terminates. The only runtime failures in the core language are arithmetic errors (§6.2). Genetic programming adds a Gas / Step Limit, so excessively expensive candidate S-expressions abort safely without stalling the GP run or game host.
+5. **Zero GC Pauses**: All values and containers are strictly immutable, forming a Directed Acyclic Graph (DAG). Persistent containers (`imbl` crate) and stack-allocated `SmolStr` operate via reference counting (`Arc`), eliminating traced garbage collection pauses entirely.
+6. **Thread-Safe Embarrassingly Parallel Evaluation**: VM execution environments are `Send + Sync` and lock-free, allowing Rayon to evaluate candidate populations across 8, 16, or 64 CPU cores with linear speedup.
+
+---
+
+## 2. Terminology
+
+| Term | Meaning |
+| :--- | :--- |
+| **S-Expression** | Lisp-style nested expression syntax: `(function-name arg1 arg2 ...)`. |
+| **STGP** | **Strongly Typed Genetic Programming**: Evolving tree-based programs where every node has a known static type. |
+| **Crossover** | Swapping subtrees between two parent ASTs to produce offspring. |
+| **Mutation** | Replacing a subtree of type $T$ with a randomly generated valid subtree of type $T$. |
+| **`TypeId`** | A 32-bit integer handle assigned by `TypeRegistry` representing a unique primitive, ADT, or composite type. |
+| **`AstNode`** | A flat, array-indexed AST node in a `Vec<AstNode>` arena buffer. |
+| **Gas Limit** | The maximum number of VM instructions a candidate program is allowed to execute during fitness evaluation. |
+| **Champion Export** | Formatting an in-memory evolved AST into clean, indented `.cb` source code via `AstFormatter`. |
+
+---
+
+## 3. Type System & Data Representation
+
+### 3.1 Primitive Types & Literal Syntax
+Carbide primitives mirror Rust's core bit-width types. Literals carry explicit or unambiguous type suffixes:
+
+| Type | Type Identifier | Literal Example | Internal Storage |
+| :--- | :--- | :--- | :--- |
+| **Unit** | `()` | `()` | 0 bytes (`()`) |
+| **Boolean** | `Bool` | `true`, `false` | `bool` (`u8`) |
+| **Integers** | `Int8`..`Int128`, `Word8`..`Word128` | `42i32`, `-10i64`, `255u8` | Primitive ints |
+| **Floats** | `Float32`, `Float64` | `3.14159f64`, `1.0f32` | `f32` / `f64` |
+| **Char** | `Char` | `'a'`, `'\n'` | Unicode `char` (`u32`) |
+| **String** | `String` | `"hello world"` | `SmolStr` (Inline $\le 22$ bytes, `Arc<str>` fallback) |
+
+#### Lexical Rules
+* Words are separated only by whitespace and parentheses. Quotes and `#` do not end a word, so `don't` and `a"b"` are single, invalid names; write `a "b"`.
+* A word starting with a digit, optionally after `+` or `-`, is a number; any other word is a name.
+* Every number carries a type suffix; an unsuffixed number is an error. Integer literals must fit their type, and float literals must be finite. A leading sign is part of the literal.
+* Integers may be written in binary (`0b1010u8`), octal (`0o17i32`), or hexadecimal (`0xFFu8`). The value must fit the type, so `0xFFi8` is out of range and `-0x80i8` is not.
+* Digits may be separated by `_` after the first (`1_000_000i64`, `0b1111_0000u8`).
+* Floats are decimal, may have an exponent (`1e-3f64`), and may omit the fraction (`2f64`). A fraction needs digits on both sides of the point: `0.5f64`, not `.5f64`.
+* String and character literals support the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, and `\u{...}`. They may not contain a raw line break.
+* Names consist of letters, digits, and `_ - + * / % < > = ! ?`.
+* Types and constructors start with an uppercase letter, including the primitive types; nothing else does. Struct, enum, and variant names are therefore capitalized, while function, field, parameter, and variable names are not. Literal suffixes are part of the literal and stay short: `i32` marks an `Int32`, `u8` a `Word8`, and `f64` a `Float64`.
+* The only qualified name is an enum constructor, such as `Shape::Circle`.
+* `.` is never part of a name. It is reserved for field access (§3.3).
+* `#` at the start of a token starts a comment that runs to the end of the line.
+* `new-type`, `struct`, `enum`, `function`, `let`, `if`, and `match` are reserved words.
+
+### 3.2 String Storage: `SmolStr`
+Identifiers, symbols, and string literals use `SmolStr`:
+* **Small Strings ($\le 22$ bytes)**: Stored inline on the stack inside a 24-byte struct. Zero heap allocations, zero atomic ref-count overhead, $O(1)$ memcpy clone.
+* **Large Strings ($> 22$ bytes)**: Automatically spill over to an immutable `Arc<str>`.
+
+### 3.3 Algebraic Data Types (Sum & Product Types)
+
+#### Product Types (Structs)
+```lisp
+# Struct Definition
+(struct Point2D
+  (x Float64)
+  (y Float64))
+
+# Instantiation
+(Point2D 10.0f64 20.0f64)
+```
+
+#### Sum Types (Enums)
+```lisp
+# Enum Definition
+(enum Shape
+  (Circle Float64)
+  (Rectangle Float64 Float64)
+  (Point))
+
+# Pattern Matching
+(let ((s (Shape::Circle 5.0f64)))
+  (match s
+    ((Shape::Circle r) (* 3.14159f64 (* r r)))
+    ((Shape::Rectangle w h) (* w h))
+    (Shape::Point 0.0f64)))
+```
+
+#### New-Types
+A new-type is a distinct type that wraps exactly one value of another type, and new-types may be nested:
+
+```lisp
+# New-Type Definitions
+(new-type Uuid String)
+(new-type UserId Uuid)
+
+# Instantiation & Nesting
+(let ((id (UserId (Uuid "550e8400-e29b-41d4-a716-446655440000"))))
+  id)
+```
+
+A new-type has no fields, so the only way to reach the wrapped value is to match on it. A struct with one field is not a new-type: its field has a name and is accessed like any other struct field.
+
+**Type System & Runtime Mechanics:**
+- **Distinct Type IDs**: In `TypeRegistry`, `UserId`, `Uuid`, and `String` each receive a distinct 32-bit `TypeId`. This enforces strict type safety during STGP crossover/mutation (e.g. an AST node expecting a `UserId` cannot be substituted with a generic `String` or `Uuid`).
+- **Transparent Runtime Storage**: At the VM runtime layer a new-type costs nothing: its values are stored as the wrapped value, while compile-time AST checking enforces type identity. Single-field structs may be stored the same way, since programs cannot observe it.
+- **Nested Patterns**: One pattern can unwrap several levels:
+  ```lisp
+  (match user_id
+    ((UserId (Uuid raw_str)) raw_str))
+  ```
+- **Field Access**: Structs, but not new-types, give access to their fields by name:
+  ```lisp
+  line.start.x                           # the field `x` of `line.start`
+  ```
+  The form is `variable.field(.field)*`, written without whitespace. Unlike in Haskell, `.` is not a function or operator but part of the syntax. Only a variable can start an access, so the result of an expression must first be bound with `let`, and a field cannot be called.
+- **Cycle Prevention**: The `TypeRegistry` validates type definitions during loading to disallow infinitely sized recursive structures (e.g., `(struct Node (next Node))`). A type that contains itself through a collection, such as `(struct Node (children (List Node)))`, is rejected for now as well, because such a type is only useful with recursion (§3.7).
+
+
+### 3.4 Central `TypeRegistry` & 32-bit `TypeId`
+Every distinct type in Carbide—primitives, ADTs, and the built-in collection and option types `(List T)`, `(Map K V)`, `(Set T)`, and `(Option T)`—is interned in a central `TypeRegistry` and assigned a compact 32-bit integer `TypeId`:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(u32);
+
+impl TypeId {
+    pub fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    pub fn value(self) -> u32 {
+        self.0
+    }
+}
+```
+
+#### Ground Type Monomorphization
+To guarantee $O(1)$ type matching during STGP crossover without runtime unification overhead, **generic container instantiations are monomorphized into ground types** during domain library loading. For example, `(List Float64)` and `(List UserId)` receive distinct, monomorphized `TypeId` values (`TypeId::new(101)` and `TypeId::new(102)`). Un-instantiated generic parameters do not exist in candidate programs during GP runs.
+
+#### Thread-Safe `TypeRegistry` & Concurrent Tuple Interning
+The registry interns anonymous tuples (e.g. `(Tuple Float64 Bool)`), which are meant for candidate body expressions; the language does not expose them yet (§3.8). Dynamic tuple creation during population seeding or mutation is thread-safe and non-blocking:
+
+1. **Structural Tuple Interning**: A tuple type is uniquely identified by its ordered sequence of field `TypeId`s: `Tuple([TypeId_1, TypeId_2, ...])`.
+2. **Concurrent `TypeRegistry`**: The `TypeRegistry` maintains a thread-safe intern table (`RwLock<HashMap<Vec<TypeId>, TypeId>>`) with an `AtomicU32` ID counter:
+   ```rust
+   pub struct TypeRegistry {
+       tuples: RwLock<HashMap<Vec<TypeId>, TypeId>>,
+       next_type_id: AtomicU32,
+   }
+
+   impl TypeRegistry {
+       pub fn get_or_register_tuple(&self, fields: &[TypeId]) -> TypeId {
+           // Fast lock-free read path
+           if let Some(&id) = self.tuples.read().get(fields) {
+               return id;
+           }
+           // Write path only for brand-new tuple combinations
+           let mut map = self.tuples.write();
+           *map.entry(fields.to_vec())
+               .or_insert_with(|| TypeId::new(self.next_type_id.fetch_add(1, Ordering::Relaxed)))
+       }
+   }
+   ```
+3. **Cross-Candidate Uniformity**: Because interning is deterministic and shared across threads, any candidate AST in the population that creates or expects `(Tuple Float64 Bool)` receives the exact same `TypeId` handle (`TypeId::new(105)`).
+4. **Parallel AST Mutation**: Population generation, mutation, and compilation run 100% concurrently across Rayon worker threads without blocking or requiring serial execution.
+
+
+
+### 3.5 Domain Specification & Candidate `function-target` (Named Return Types)
+A domain definition file (`library.cb`) defines available building blocks and specifies the target candidate prototype signature using `function-target`.
+
+The candidate `main` function **must return a named type** (e.g. primitive `Float64`/`Bool`, named `struct`, named `enum`, or explicit collection such as `(List T)`). 
+
+> **Design Rule**: Anonymous `(Tuple ...)` types are forbidden as top-level `main` return types to enforce self-documenting domain boundaries and clean 1-to-1 Rust mapping. Once the language has them (§3.8), anonymous tuples remain fully supported *inside* candidate body expressions for local intermediate calculations.
+
+```lisp
+# library.cb - Complete Domain Specification
+
+# 1. Types & Data Structures
+(struct GameState (enemy_distance Float64) (health Float64) (ammo Int32))
+(struct AIActionResult (action Command) (confidence Float64)) # Named product type for multi-value main returns!
+(enum Command (Attack Int32) (Retreat) (HoldPosition))
+
+# 2. Target Prototype Specification (Target Candidate 'main')
+# Syntax: (function-target function_name ((param_name ParamType) ...) ReturnType)
+(function-target main ((state GameState)) AIActionResult)
+```
+
+When the VM evaluates a candidate program, the resulting value left on the stack is checked against `ReturnType` and returned directly to the host caller.
+
+### 3.6 Restricted Operator & Terminal Sets (Function Whitelisting)
+
+To support specialized genetic programming tasks (such as boolean logic synthesis, symbolic regression over restricted operators, or domain-constrained AI), Carbide domain specifications allow users to restrict the allowable set of operators, functions, and terminal inputs.
+
+#### Configuration in `.cb` Domain Specification
+Users can explicitly declare a whitelist of allowed functions/operators and terminal inputs:
+
+```lisp
+# library.cb - Restricted Boolean Logic Domain Example
+
+# 1. Target candidate signature taking boolean inputs
+(function-target synthesize-circuit ((in0 Bool) (in1 Bool) (in2 Bool)) Bool)
+
+# 2. Whitelist allowed operators
+(allow-operators (and or xor not))
+
+# 3. Whitelist allowed terminal inputs
+(allow-terminals (in0 in1 in2))
+```
+
+#### Generator & Mutation Mechanics
+* **Filtered Grammar Seeding**: When seeding candidate AST populations or generating random subtrees during mutation for target type `T`, the generator samples exclusively from the whitelisted operators and terminals.
+* **Type-Safe Operator Selection**: Only whitelisted operators whose output `TypeId` matches `T` are considered during AST tree construction.
+* **Crossover Preservation**: Subtree crossover ($O(1)$ `TypeId` matching) preserves the restricted operator set, as offspring subtrees inherit only operators present in parent trees.
+
+---
+
+### 3.7 Front End: From Source Text to Typed AST
+
+Source text reaches the VM in stages:
+
+`Text -> syntax tree (with source spans) -> name resolution & type checking -> typed AstBuffer -> bytecode`
+
+* **`carbide_parser`** turns text into an untyped syntax tree. Every syntax node carries its source span for error messages. Parsing stops at the first error. The accepted forms are:
+  ```lisp
+  (new-type Name Type)
+  (struct Name (field Type)...)
+  (enum Name (Variant Type...)...)
+  (function name ((parameter Type)...) ReturnType body)
+  (function-host name ((parameter Type)...) ReturnType)
+
+  variable.field                         # field access
+  (let ((name value)...) body)
+  (if condition consequent alternative)
+  (match scrutinee (pattern body)...)
+  (function argument...)                 # call of a function or a built-in function
+  (Constructor argument...)              # new-type, struct, or enum value
+  Constructor                            # same as (Constructor)
+  (empty Type)                           # the empty List, Map, or Set of that type
+  (Option::None Type)                            # the absent value of the Option type with that element type
+  # A pattern is a variable name, Constructor, or (Constructor pattern...).
+  # Constructor in a pattern is the same as (Constructor).
+  # A Type is a name, or a name applied to types, such as (List Float64) or (Map String (Set Int32)).
+  ```
+* **`carbide_checker`** resolves names, checks types, and builds a **`Module`**: type definitions plus functions, each with its own `AstBuffer` body. Every `AstNode` receives its `TypeId` here.
+* **Host functions**: `function-host` declares a function that the embedding host implements (§6.3), with a signature and no body. Its parameter and return types must be primitive types or new-types of them (§6.3). It shares one namespace with the program's own functions, so a name cannot be declared twice, nor be the name of a built-in function. A call of it looks like any other call, and the checker records it as a `Callee::Host` and lists the declarations in `Module::host_functions`. A host function cannot call back into the program, so it cannot be part of a call cycle.
+* **Annotations**: Function parameter and return types are written explicitly. Types inside function bodies are inferred locally.
+* **Scoping**: The bindings of one `let` do not see each other. A name cannot be defined while it is already in scope, so there is no shadowing: not by `let`, not by pattern variables, and not of parameters.
+* **Built-in functions**: Operators such as `+` are ordinary calls, not a separate form. The functions that the VM implements directly form a closed set, the `Builtin` enum, and a `Call` node names either a function of the module or a `Builtin` (its `Callee`). The checker knows `+ - * / %` (two numbers of one type), `sqrt` (one float), `< <= > >=` (two numbers or characters of one type), `= !=` (two values of one primitive type; floats follow IEEE 754, so `NaN` is not equal to itself), `and or xor` (two `Bool`s), and `not` (one `Bool`). There are no implicit conversions, and a function cannot be given the name of a built-in function.
+* **Errors**: Checking stops at the first error, as parsing does, and every error carries a source span.
+* **No recursion (for now)**: The checker rejects any cycle in the call graph, including calls made through `map` and `fold`. Because every call target is known statically, this guarantees termination and makes maximum stack depths computable before execution (§6.2). Support for recursion will be added later.
+* **Collections**: `(List T)`, `(Map K V)`, `(Set T)`, and `(Option T)` are built-in type constructors (§3.8). They are written with `(empty Type)`, `(list element...)`, `(Option::Some value)`, and `(Option::None Type)`, and each use is instantiated to a ground type (§3.4). `Option::Some` and `Option::None` may be matched like the variants of any other enum: `(match found ((Option::Some value) value) (Option::None 0.0f64))`. The names `List`, `Map`, `Set`, and `Option` cannot be given to user-defined types.
+* **Built-in operations on collections**. Like the operators, they are built-in functions and cannot be redefined.
+
+  | Function | Applies to | Result |
+  | :--- | :--- | :--- |
+  | `(list element...)` | one or more elements of one type | `(List T)` |
+  | `(size collection)` | `List`, `Map`, `Set` | `Word64` |
+  | `(get list index)` | `(List T)` and a `Word64` | `(Option T)` |
+  | `(get map key)` | `(Map K V)` and a `K` | `(Option V)` |
+  | `(first list)`, `(last list)` | `(List T)` | `(Option T)` |
+  | `(append list element)`, `(prepend list element)` | `(List T)` and a `T` | `(List T)` |
+  | `(concat list list)` | two `(List T)` | `(List T)` |
+  | `(insert map key value)` | `(Map K V)`, a `K`, and a `V` | `(Map K V)` |
+  | `(insert set element)` | `(Set T)` and a `T` | `(Set T)` |
+  | `(remove map key)`, `(remove set element)` | `Map`, `Set` | the same type |
+  | `(contains map key)`, `(contains set element)` | `Map`, `Set` | `Bool` |
+
+  Collections are persistent: every operation returns a new collection and leaves its arguments unchanged. Nothing here fails at run time. A lookup that finds nothing returns `Option::None`, `insert` replaces the value of an existing key, and `remove` of a missing key returns the collection unchanged.
+* **Ordering of keys**: A `Map` and a `Set` are ordered trees, so iterating over them is deterministic, which genetic programming needs to reproduce results. Keys may have any type. Values are ordered structurally: numbers by value (floats by IEEE 754 `totalOrder`, so `NaN` after every other float, except that `-0.0` and `0.0` are the same key), characters by code point, strings bytewise, `false` before `true`, structs field by field, enum values by variant and then payload, and collections element by element. This is independent of `==`, which compares only primitives. How comparison of user-defined types should work for user code is to be decided when recursion arrives.
+* **`map` and `fold`**: `(map function list)` calls `function` on each element and gives the `List` of the results. `(fold function initial collection)` calls `function` with the accumulated value and the next element, starting with `initial`, and gives the final accumulated value. It works on a `List`, on a `Set` (in order), and on a `Map` (in key order), whose function takes the accumulated value, the key, and the value. The function argument must be the name of a function (user-defined, a host function, or one of the operators such as `+`), resolved and type-checked statically. It is part of the AST node rather than a subtree, so no function value ever exists at runtime, and the VM runs the loop with direct calls. In GP, whitelists (§3.6) apply to the named function, and mutation may only replace it with one of the same signature.
+  ```lisp
+  (function square ((x Float64)) Float64 (* x x))
+  (function sum-of-squares ((values (List Float64))) Float64
+    (fold + 0.0f64 (map square values)))
+  ```
+
+The genetic programming engine builds `AstBuffer`s directly and skips both text stages.
+
+### 3.8 Initial Environment
+
+The first usable version of Carbide is deliberately minimal. It can evaluate expressions (including `let`, `if`, and exhaustive `match`) and define functions, new-types, structs, and enums over the primitive types, through `carbide check` and `carbide run` (§7).
+
+Collections (below) and host functions (§6.3) are available. Gas and genetic programming come later.
+
+**Collections are built-in types, not user-defined generics.** `List`, `Map`, `Set`, and `Option` are type constructors that the checker knows, and their operations are built-in functions that work across element types (§3.7). Because users cannot declare generic types, no type parameter ever appears in a program: every instantiation is a ground type. There is one sequence type, `List`, a persistent balanced tree. A linked list that supports taking apart a list by pattern is only useful with recursion and can be reconsidered then. Until then a type cannot contain itself even through a collection, so `(struct Node (children (List Node)))` is an error and trees cannot be defined. Anonymous tuples are not part of the language yet: structs cover returning several values, and the functions given to `fold` over a `Map` receive the key and the value as two arguments.
+
+**Reserved names.** The names of the built-in functions (`+`, `sqrt`, `list`, `size`, `get`, `first`, `last`, `append`, `prepend`, `concat`, `insert`, `remove`, `contains`, `map`, `fold`, and so on), the keyword `empty`, and the type names `List`, `Map`, `Set`, and `Option` cannot be defined by a program. Generated programs, such as those of genetic programming, must avoid them when they name functions.
+
+**Floats as keys.** Map keys and set elements order floats by IEEE 754 `totalOrder`, except that `-0.0` and `0.0` are the same key, as they are to `==`. A `NaN` is equal to itself as a key, although `(== nan nan)` is false.
+
+### 3.9 Deliberately Excluded (For Now)
+
+* Macros, `eval`, and `quote`.
+* Recursion (planned for later, §3.7).
+* `lambda`, closures, and function-typed values.
+* User-defined generics and tuples (see §3.8).
+* Refinement types such as non-zero or non-negative numbers.
+* A REPL, and with it incremental or repeated definition of names.
+* Effectful host functions (§6.3).
+
+---
+
+## 4. Memory Layout: Arena AST (`Vec<AstNode>`)
+
+Instead of recursive heap pointers (`Box<Node>`), a candidate Carbide program is stored in a **contiguous vector arena**:
+
+```rust
+pub struct AstBuffer {
+    nodes: Vec<AstNode>,
+    root: NodeId,
+}
+
+pub struct AstNode {
+    type_id: TypeId,       // 4 bytes: Self-typed for O(1) crossover matching
+    kind: NodeKind,        // Literal, Variable, Call, Match, ...
+    children: SmallVec<[NodeId; 2]>, // Array index handles into arena
+}
+```
+
+
+### Benefits for Genetic Programming:
+1. **Cache-Coherent Memory**: Scanning nodes in a candidate tree hits contiguous L1/L2 CPU cache lines.
+2. **Instant Crossover & Cloning**: Cloning or copying a candidate tree is a single vector slice copy.
+3. **No Lifetime Friction**: `NodeId = u32` avoids Rust lifetime and borrow-checker friction.
+
+---
+
+## 5. Genetic Programming Engine
+
+### 5.1 Type-Safe Subtree Crossover ($O(1)$ Matching)
+To perform crossover between Parent A and Parent B:
+1. Select a random target node $N_A$ in Parent A with type `T = N_A.type_id`.
+2. Filter Parent B's nodes for all candidate subtrees where `node.type_id == T`.
+3. Swap the subtrees at $N_A$ and $N_B$. Because `node_a.type_id == node_b.type_id`, the resulting offspring tree is **100% syntactically and semantically valid**.
+
+```mermaid
+flowchart TD
+    subgraph Parent A
+        NA["Subtree A (type_id = TypeId(1) [Float64])"]
+    end
+    subgraph Parent B
+        NB["Subtree B (type_id = TypeId(1) [Float64])"]
+    end
+    
+    NA <-->|O(1) TypeId Swap| NB
+```
+
+### 5.2 Type-Safe Subtree Mutation
+To mutate a node $N$ in Tree A:
+1. Identify $T = N.\text{type\_id}$.
+2. Generate a random valid Carbide AST expression evaluating to $T$.
+3. Replace node $N$ with the generated subtree.
+
+### 5.3 Ephemeral Random Constants (ERCs) & Gaussian Mutation
+In addition to subtree replacement, `carbide_gp` supports **Ephemeral Random Constants (ERCs)**:
+- **Generation**: Floating-point and integer literal nodes are seeded with random values sampled from configured domain ranges.
+- **Gaussian Perturbance Mutation**: A float literal node $N$ can mutate by adding Gaussian noise: $v' = v + \mathcal{N}(0, \sigma^2)$, allowing fine-grained numerical optimization during evolution.
+
+### 5.4 Bloat Control & Soft Parsimony Pressure
+Rather than enforcing artificial hard tree-depth caps—which might prevent finding complex valid solutions—Carbide employs **Parsimony Pressure**. Candidate programs are allowed to grow to arbitrary depths, but their fitness incorporates a soft complexity penalty proportional to total node count:
+
+$$\text{ParsimonyPenalty} = \lambda \times \text{node\_count}(\text{AST})$$
+$$\text{AdjustedFitness} = \text{RawFitness} - \text{ParsimonyPenalty}$$
+
+Because every VM instruction already consumes step gas (`gas_remaining -= 1`), actual execution time is inherently bounded by the VM. Simple uniform node counting provides clean parsimony pressure without requiring complex per-node weight tuning. `Parsimony` counts the nodes of the tree below the root, not the arena, which may still hold nodes that a replacement left behind.
+
+### 5.4.1 How `carbide_gp` Keeps Offspring Valid
+* **Vocabulary**: a `Vocabulary` holds the parameters of the candidate, the allowed operators and terminals (`allow_operators`, `allow_terminals`), whether conditionals and ephemeral constants may appear, and nothing else. Its `Grammar` derives, per type, the productions that build it (operators typed as the checker types them, terminals, constants, `if`), and the height of the smallest tree for each type, so generation can always finish within a height budget or report `CannotGenerate`.
+* **Generation** (`Generator`): `Full` and `Grow` trees and a ramped half-and-half seed population. Generated trees use variables, constants, operators, `if`, and, for the types given to `Vocabulary::with_types`, constructions: structs, every enum variant, new-types, `Option`s, empty collections, and struct field access. They contain no `let` or `match`. `Vocabulary::with_functions_of` adds calls of the module's functions and host functions, minus the target and anything that can reach it, which would make a call cycle.
+* **Scope**: a subtree may use `let` and `match` variables, so moving one is only valid where each of its free variables is visible with the same type. Crossover swaps two subtrees and requires the free variables of both to be visible at both places (`Scope`, computed by walking from the root). Mutation generates new subtrees from every variable that is visible at the target and not hidden by another of the same name, the candidate's own `let` and pattern variables included, besides the allowed parameters.
+* **Crossover and mutation** work on a compacted copy of the tree (no orphans, no shared nodes), so node ids are `0..node_count` and the nodes of one type are found with one scan. If the chosen place has no compatible partner, another place is tried; `NoCompatibleSubtrees` and `NoReplaceableSubtree` are returned only when none has.
+* **Randomness** comes from a seeded `RandomSource` (`rand`'s `StdRng`), so a run can be repeated with the same version of `rand`.
+
+### 5.5 AST Simplification Engine (Standard & User-Defined Rules)
+To eliminate redundant expressions, optimize VM instruction count, and produce clean champion `.cb` code, `carbide_ast` incorporates a deterministic **AST Simplification Engine**.
+
+#### Standard Simplification Rules
+Built-in algebraic reduction rules automatically contract standard identities:
+
+| Category | S-Expression Pattern | Simplified Reduction |
+| :--- | :--- | :--- |
+| **Additive Identity** | `(+ 0 $e)` or `(+ $e 0)` | `$e` |
+| **Multiplicative Identity** | `(* 1 $e)` or `(* $e 1)` | `$e` |
+| **Multiplicative Zero** | `(* 0 $e)` or `(* $e 0)` | `0` |
+| **Boolean Identity** | `(and $e true)` or `(and true $e)` | `$e` |
+| **Boolean Absorption** | `(and $e false)` or `(or $e true)` | `false` / `true` |
+| **Self-Sub/Comparison** | `(- $e $e)` or `(== $e $e)` | `0` / `true` |
+| **Branch Elimination** | `(if true $then $else)` / `(if false $then $else)` | `$then` / `$else` |
+| **Constant Folding** | `(+ 2.0f64 3.0f64)` | `5.0f64` |
+
+Simplification serves genetic programming and keeps the *logical* meaning of an expression, not its exact behaviour. A rule such as `(* 0 $e) -> 0` means "don't bother evaluating `$e`", even if `$e` could fail. Floats count as the numbers they stand for, so the quirks of floating-point arithmetic are ignored: `(- $e $e)` is `0` and `(== $e $e)` is `true` even when `$e` is an infinity or `NaN`, `(* $e 0)` is `0` whatever `$e` is, and `-0.0` and `0.0` are the same number, both in constant folding and when two subexpressions are compared. Only constant folding is exact: it gives the result that running the expression would, and leaves alone a call that would fail or whose float result is not finite.
+
+Simplification is one bottom-up pass. A node is reduced as long as a rule applies to it, and the nodes that a rule builds are reduced at once, so the pass leaves nothing reducible.
+
+**To consider later**: A fallibility analysis, inferring which expressions and functions can fail, would let simplification preserve errors where that matters.
+
+#### User-Defined Domain Simplification Rules
+Users can declare domain-specific rewrite rules in their domain specification (`library.cb`) or via the Rust API:
+
+```lisp
+# library.cb - Custom Domain Simplification Rules
+(rule (distance $p $p) 0.0f64)                  # Distance to self is 0
+(rule (vector-len (vector-zero)) 0.0f64)        # Length of zero vector is 0
+```
+
+#### Static Rule Validation (`size(replacement) < size(target)`)
+To guarantee $O(N)$ termination and zero wasted CPU passes during simplification:
+- **Static Invariant**: When domain specifications (`library.cb`) or API rules are registered, `SimplificationRule::new` (in `carbide_ast`) verifies that every user-defined rule satisfies $\text{node\_count}(\text{replacement}) < \text{node\_count}(\text{target})$.
+- **Domain Load Error**: Any user rule that attempts to expand AST size ($\text{node\_count}(\text{replacement}) > \text{node\_count}(\text{target})$) is rejected at domain initialization time with a clear error message. This prevents infinite rewrite loops and ensures rapid simplification passes.
+- **Copies**: A metavariable may occur in the replacement at most as often as in the pattern. Together with the node count limit this means an instantiated replacement is never bigger than the expression it replaces.
+- **Equal sizes**: Rules that keep the size, such as commuting operands, are rejected for now; they can undo each other and would need a built-in canonical ordering instead.
+
+
+### 5.6 Binary Serialization for Disk Spilling
+If population sizes exceed RAM limits, candidate ASTs are serialized using **`bincode`** zero-copy binary format rather than formatted to text S-expressions. Binary loading is **50x faster** than text parsing.
+
+### 5.7 Champion Export (`AstFormatter`)
+When GP completes, any evolved AST can be converted to human-readable `.cb` source code via `AstFormatter::to_cb_source(&ast)`:
+
+
+```lisp
+# Sample Exported Champion S-Expression (champion.cb)
+(function ai-control-step ((distance Float64) (health Float64)) Command
+  (if (< health 20.0f64)
+      (Command::Retreat)
+      (if (< distance 5.0f64)
+          (Command::Attack 100i32)
+          (Command::Advance))))
+```
+
+---
+
+## 6. Execution Engine & VM Architecture
+
+### 6.1 Linear AST $\rightarrow$ Bytecode Emission
+Compiling an AST to bytecode is linear in its size: a function compiles to at most **4 instructions per AST node and per pattern node, plus its `Return`**. The compiler performs a single $O(N)$ tree walk emitting fixed 64-bit aligned VM instructions:
+
+```rust
+pub enum OpCode {
+    PushConstant(u32),                         // Index into the program's constant pool
+    GetLocal(u32),                             // Parameters are the first locals of a frame
+    SetLocal(u32),
+    CallFunction(u32),                         // Direct O(1) index into the function table
+    CallBuiltin { builtin: Builtin, operand: PrimitiveType }, // `operand`: type of the first argument
+    BranchIfFalse(u32),                        // Forward offsets only: there are no loops yet
+    Jump(u32),
+    JumpUnlessVariant { variant_index: u16, offset: u32 },
+    MakeStruct(u16),
+    MakeEnum { variant_index: u16, payload_count: u16 },
+    GetField(u16),                             // Field of a struct or payload value of an enum
+    MakeList(u32),                             // Pops that many values and pushes a list of them
+    CallCollection { builtin: Builtin, argument_count: u8 }, // A built-in operation on collections
+    MapFunction(u32),                          // `map` with a function of the program
+    FoldFunction(u32),                         // `fold` with a function of the program
+    MapOperator { builtin: Builtin, operand: PrimitiveType },  // `map` with an operator such as `sqrt`
+    FoldOperator { builtin: Builtin, operand: PrimitiveType }, // `fold` with an operator such as `+`
+    Return,
+    Unreachable,                               // Failure of the last arm of an exhaustive `match`
+}
+```
+
+Every instruction fits in 64 bits. Jump offsets are relative and function indexes are program-wide, so functions are simply laid out one after the other. Local variables, pattern variables, and parameters live in numbered slots of the function's frame, which sits on the operand stack; a `match` compiles to a chain of tests that jump to the next arm on failure, and pattern variables name the slot that holds the part they match. The compiler (`Compiler::compile(module, "main")`) also computes the static stack bounds (§6.2) while it emits code.
+
+#### Runtime Stack `Value` Representation
+At the VM execution layer, data values on the operand stack are represented by `enum Value`:
+
+```rust
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Unit,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Int128(i128),
+    UInt128(u128),
+    Float(f64),
+    Char(char),
+    String(SmolStr),
+    Struct(Arc<[Value]>),
+    Enum { variant_index: u16, payload: Arc<[Value]> },
+    List(imbl::Vector<Value>),
+    Map(imbl::OrdMap<OrderedValue, Value>),
+    Set(imbl::OrdSet<OrderedValue>),
+}
+```
+*(`OrderedValue` wraps a `Value` and orders it as described in §3.7. An `Option` is an `Enum` whose variant 0 is `Option::None` and variant 1 is `Option::Some`.)*
+*(New-types like `Uuid`, which wraps a `String`, are stored unboxed at runtime as `Value::String`, achieving zero allocation indirection while compile-time AST checking enforces distinct `TypeId`s).*
+
+### 6.2 Error Handling & Gas Step Limit
+
+Functions always terminate (§3.7), but some arithmetic operations can fail. Execution then stops with a `VmError`:
+
+* Division or modulo by zero.
+* `sqrt` of a negative number.
+* Integer overflow.
+
+Floats follow IEEE 754 instead: dividing a float by zero or overflowing gives an infinity or `NaN`, not a `VmError`. Integers of every width are checked against their own width, so `127i8 + 1i8` overflows. The remainder of the minimum value by `-1` is `0` for every width, not an overflow.
+
+```rust
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum VmError {
+    #[error("Division by zero")]
+    DivideByZero,
+    #[error("Square root of a negative number")]
+    NegativeSquareRoot,
+    #[error("Integer overflow")]
+    IntegerOverflow,
+    #[error("The gas limit was reached")]
+    GasExhausted,
+}
+
+pub struct CarbideVm {
+    stack: Vec<Value>,
+    frames: Vec<CallFrame>,   // One per active function call: return address and locals base
+}
+
+
+impl CarbideVm {
+    pub fn execute(&mut self, program: &Program) -> Result<Value, VmError> {
+        let mut instruction_pointer: InstructionAddress = program.entry_point();
+        loop {
+            match program.instruction(instruction_pointer) {
+                // Opcode execution logic: advances, jumps, calls or returns...
+            }
+        }
+    }
+}
+
+```
+
+Violated VM invariants, such as stack underflow or a value of the wrong type, are bugs in Carbide rather than program errors, so they are not `VmError` variants.
+
+#### Static Stack Bounds
+Without recursion the call graph is acyclic, so the compiler computes the maximum call depth (the longest path through the graph) and the maximum operand stack size in linear time. The VM allocates both stacks to those sizes before execution, so neither can overflow or grow while running, and no call depth limit is needed.
+
+#### Gas Limit (Introduced with Genetic Programming)
+Termination is guaranteed, but running time can still be exponential in program size (e.g. a long chain of functions that each call the next one twice). Genetic programming therefore adds a **Gas Limit**: the VM counts down `gas_remaining` on every instruction and fails with `VmError::GasExhausted` at zero. The standalone environment has no gas limit.
+
+The limit is a `Gas` value given per run (`CarbideVm::execute_with_gas`, or `execute_with_context_and_gas` for programs with host functions); `execute` runs with `Gas::UNLIMITED`. One unit is spent per instruction, and one more for each element that `map` and `fold` go through, so a loop over a long collection cannot hide inside a single instruction. `CarbideVm::gas_used` reports what the last run spent, whether it succeeded or not; the adaptive scaling below reads it.
+
+When a candidate fails with any `VmError`, the GP harness assigns a fitness penalty and proceeds to the next candidate without crashing the host.
+
+#### Adaptive Dynamic Gas Scaling (Median Gas Budgeting)
+Rather than maintaining a static hardcoded gas limit throughout the entire evolution run, `carbide_gp` dynamically recalculates the gas limit per generation based on population performance:
+
+$$\text{GasLimit}_{\text{gen } k+1} = \text{clamp}\left( 2.0 \times \text{MedianGas}_{\text{gen } k}, \; \text{MinGas}, \; \text{MaxGas} \right)$$
+
+* **Why Median (not Mean)**: Candidate populations may contain extremely expensive candidates that run until they hit the gas ceiling. The **median** measures the true central tendency of functional candidates and is immune to such outliers.
+* **Generous Headroom ($2.0\times$)**: Scaling by $2.0\times$ the median gas of successful candidates from generation $k$ provides generous computational headroom for offspring to evolve deeper logic in generation $k+1$.
+* **Safeguard Bounds**:
+  - `MinGas` (e.g. 500 steps): Prevents the limit from collapsing if early candidates evaluate simple constant expressions.
+  - `MaxGas` (e.g. 100,000 steps): Hard ceiling protecting host execution.
+  - `Gen 0 Seed`: Starts with an initial seed gas budget (e.g. 1,000 steps).
+
+
+### 6.3 Host Rust Call Interface (Foreign Function Interface / Host API)
+
+To enable calling native Rust code from Carbide programs (for game engine queries, math libraries, or spatial lookups), Carbide provides a dedicated Host Call Interface.
+
+#### Pure Read-Only Host Access Philosophy
+Carbide operates strictly as a **pure decision engine**. Host functions are provided **read-only access** (`&HostContext`) to host state. Carbide programs **cannot mutate host state directly**, and there are no effectful host functions. The only output is the program's result, which the caller (the CLI or an embedding host) receives and may display after execution ends.
+
+Instead, a candidate Carbide program computes a decision and returns a structured value (e.g. `struct` or `enum` command like `AIActionResult`). The host Rust engine then inspects the returned value and applies state mutations in the game loop.
+
+#### Benefits of Read-Only Host Context:
+1. **100% Lock-Free Parallel Fitness Evaluation**: Multiple Rayon worker threads can concurrently query `&HostContext` without locks, mutexes, or data races (`Send + Sync`).
+2. **Referential Transparency & Determinism**: Evaluating a candidate tree with identical inputs and `&HostContext` produces identical outputs, as long as the host functions themselves are deterministic, which is the host's responsibility.
+3. **No Unintended Side-Effects**: Candidate S-expressions evolved during GP runs cannot accidentally mutate host memory or break game state invariants.
+
+#### Host Function Registration
+A host function receives a read-only reference to the host's context and a slice of the argument values. It returns a `Value` of the type that its signature states, or a `HostError`. A signature (`HostSignature`) lists the `HostType` of every argument and of the result. A `HostType` is as precise as the VM can tell values apart: it names the width of a number (`Int32` and `Int64` differ, although both are stored as `Value::Int`), and a new-type has the type that it wraps. Only primitive types, and new-types of them, can be used in a host function declaration; the checker refuses structs, enums, tuples, options, lists, maps, and sets (`UnsupportedHostType`), because the VM cannot check their contents. That can change once a signature can describe them. The host states the signature when it registers the function, and `bind` refuses a function whose signature is not the one that the program declares, so a mismatch is an error before the run. The VM also checks every result: one of the wrong variant, or a number outside the range of its width, ends the run with `VmError::HostResultMismatch` instead of confusing the instructions that use the value. Every registered function is available to every program that declares it. The context type is chosen by the host; `()` serves when there is none.
+
+```rust
+use carbide_vm::{BoundProgram, CarbideVm, HostError, HostRegistry, HostSignature, HostType, Value};
+
+fn rust_pathfind(context: &GameContext, arguments: &[Value]) -> Result<Value, HostError> {
+    let [Value::Float(x), Value::Float(y)] = arguments else {
+        return Err(HostError::new("expected two floats"));
+    };
+    let distance: f64 = context.navmesh.query_distance(*x, *y).ok_or_else(|| HostError::new("outside the navmesh"))?;
+    Ok(Value::Float(distance))
+}
+
+let mut registry: HostRegistry<GameContext> = HostRegistry::new();
+let signature: HostSignature = HostSignature::new(vec![HostType::Float64, HostType::Float64], HostType::Float64);
+registry.register("rust_pathfind", signature, rust_pathfind)?;
+// Binding finds every host function that the program calls, so a missing one is reported before the run starts.
+// The result runs this program only: the functions cannot be paired with another program by mistake.
+let bound: BoundProgram<'_, GameContext> = registry.bind(&program)?;
+let result: Value = CarbideVm::new().execute_with_context(&bound, &context)?;
+```
+
+`CarbideVm::execute` is the same without host functions: a program that calls one fails with `VmError::UnboundHostFunction`, which is what `carbide run` reports. A program may declare host functions that it never calls.
+
+#### Carbide S-Expression Host Declarations
+Host functions are declared in domain specification files (`library.cb`):
+
+```lisp
+# Declare native Rust function signature in domain library
+(function-host rust_pathfind ((x Float64) (y Float64)) Float64)
+
+# Call host function inside Carbide candidate expressions
+(let ((cost (rust_pathfind 10.0f64 20.0f64)))
+  (* cost 1.5f64))
+```
+
+#### Bytecode Integration & Execution Safety
+- **Opcode**: `OpCode::CallHost(u32)` indexes into the program's host function entries, which the compiler numbers in order of first call and which hold each function's name and the signature that the program declares for it. `HostRegistry::bind` turns them into a `BoundProgram` in the same order. The arguments stay on the operand stack while the function runs and are replaced by its result.
+- **Panic Safety**: Host calls wrap execution in `std::panic::catch_unwind`. A Rust panic inside a host function is caught and converted into `VmError::HostPanic` (this needs unwinding panics, and the panic hook still reports the panic first), and an `Err` of the function becomes `VmError::HostFailure`; both name the function and carry a message, and both end the run like any other `VmError`. The VM can run another program afterwards.
+- **Gas Accounting** (once gas exists, §6.2): Host functions deduct a baseline gas cost upon entry, plus optional custom gas cost calculations for computationally heavy operations.
+- **Thread Safety**: All host function bindings are `Send + Sync`, so a registry can be shared and Rayon can execute population evaluations concurrently across CPU cores. The context must be `Sync` to be shared the same way; the VM itself does not require it.
+
+
+
+---
+
+## 7. Standalone Environment
+
+The `carbide` CLI runs programs without any embedding host or genetic programming run:
+
+* **`carbide check <file.cb>`**: Parses and type-checks a program, reporting errors with source locations.
+* **`carbide run <file.cb>`**: Checks and compiles the program, executes its zero-parameter `main` function, and prints the result.
+
+A standalone program consists of `new-type`, `struct`, `enum`, `function`, and `function-host` definitions. No host provides the host functions, so a program that calls one fails with a runtime error. It needs no `function-target`, which only GP domain specifications require. The named return type rule for `main` (§3.5) applies.
+
+**Result printing** happens after execution ends and uses Carbide literal and constructor syntax. The printer is driven by the return type's `TypeId`, because runtime values alone carry neither type names nor variant names, and new-types are unboxed.
+
+**Runtime errors** (§6.2) are reported by `carbide run`. There is no gas limit.
+
+---
+
+## 8. Persistent Data Structures & Structural Sharing
+
+Built-in collections feature **structural sharing** via Rust's persistent data structures (`imbl` crate):
+
+| Container Type | Internal Implementation | Complexity | Structural Sharing |
+| :--- | :--- | :--- | :--- |
+| **`List[T]`** | Relaxed Radix Balanced Tree (`imbl::Vector<T>`) | `append`, `prepend`, `get`: $O(\log N)$ | Shared tree nodes for unmodified subtrees. |
+| **`Map[K, V]`** | Balanced B-tree (`imbl::OrdMap<K, V>`) | `insert`, `get`, `remove`: $O(\log N)$ | Shared tree nodes for unmodified subtrees. |
+| **`Set[T]`** | Balanced B-tree (`imbl::OrdSet<T>`) | `insert`, `contains`, `remove`: $O(\log N)$ | Shared tree nodes for unmodified subtrees. |
+
+Maps and sets are trees rather than hash tables because iteration order must be deterministic, and because every value has a total order (§3.7) but not every value has a stable hash.
+
+## 9. Multithreading & Parallel Fitness Evaluation
+
+Candidate evaluations during GP runs are **embarrassingly parallel**. Candidate #1 and Candidate #10,000 are completely independent.
+
+### Lock-Free Read-Only `HostContext` & Rayon Worker Thread Pooling
+Rayon distributes evaluation tasks across OS worker threads (matching hardware CPU cores). Because `HostContext` access is strictly **read-only**, thousands of parallel candidate tasks can concurrently read `&HostContext` without locks or contention.
+
+To eliminate heap allocation thrashing during evaluation loops, each OS worker thread initializes its own reusable `CarbideVm` instance using Rayon's `par_iter().map_init()`:
+
+```rust
+use rayon::prelude::*;
+
+pub fn evaluate_population(
+    population: &[AstBuffer],
+    host_context: &HostContext,
+    max_gas: u64,
+) -> Vec<f64> {
+    population
+        .par_iter()
+        .map_init(
+            || CarbideVm::new(max_gas), // One VM stack allocation per Rayon worker thread
+            |vm: &mut CarbideVm, candidate_ast: &AstBuffer| {
+                vm.reset(max_gas); // Reset stack pointer & gas limit without heap allocation
+                let bytecode: Vec<OpCode> = Compiler::compile(candidate_ast);
+                match vm.execute_with_context(&bytecode, host_context) {
+                    Ok(result_value) => host_context.compute_fitness(result_value),
+                    Err(VmError::GasExhausted) => 0.0, // Fitness penalty for excessive cost
+
+                    Err(_) => 0.0,
+                }
+            },
+        )
+        .collect()
+}
+```
+
+
+---
+
+## 10. Project Directory & Module Layout
+
+The `carbide` workspace is organized into clean, specialized Rust crates:
+
+```text
+carbide/
+├── Cargo.toml                  # Workspace root manifest
+├── devenv.nix                  # Nix/Devenv environment configuration
+├── devenv.yaml                 # Devenv inputs
+├── rust-toolchain.toml         # Rust stable toolchain configuration
+├── DESIGN.md                   # This architecture document
+├── crates/
+│   ├── carbide_types/          # TypeRegistry, TypeId, Primitive definitions
+│   ├── carbide_ast/            # AstBuffer, AstNode arena, AstFormatter pretty-printer
+│   ├── carbide_parser/         # S-expression lexer & parser (# comments, literals)
+│   ├── carbide_checker/        # Name resolution, type checking, Module construction
+│   ├── carbide_compiler/       # Linear AST -> Bytecode emitter
+│   ├── carbide_vm/             # Indexed Bytecode VM engine
+│   ├── carbide_gp/             # STGP Crossover, Mutation, Rayon fitness evaluator
+│   └── carbide_cli/            # `carbide` command-line interface
+└── benches/                    # Criterion benchmarks (Lexer, Compiler, VM MIPS, Rayon)
+```
+
+---
+
+## 11. Name & Branding Rationale
+
+### Why "Carbide"?
+Originally conceived during early exploration of Scheme/Lisp architectures (referencing *Steel*), **Carbide** has evolved into a completely independent language and VM designed specifically for Strongly Typed Genetic Programming and high-speed Game AI.
+
+The name **Carbide** is an excellent fit for the project:
+1. **Extreme Hardness & Precision**: Carbide (e.g. Tungsten Carbide) is an ultra-hard industrial compound used for high-speed cutting tools and precision manufacturing. This reflects Carbide's strict static type safety (zero runtime type errors during GP runs) and hardened AST memory layouts.
+2. **High Speed Execution**: Carbide tools are engineered to operate under intense thermal and mechanical stress without degrading. Similarly, the Carbide VM is built for zero GC pauses, linear-time compilation, and high-frequency game engine ticks.
+3. **Short & Distinctive**: Concise `.cb` file extension, clean crate naming (`carbide_vm`, `carbide_types`, etc.), and strong identity separate from existing scripting engines.
+
