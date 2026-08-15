@@ -8,7 +8,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 
 | Component | Primary Risk Factors | Mitigation Strategy |
 | :--- | :--- | :--- |
-| **1. Type System & Arena Layout** | Thread-safe tuple interning races; array index corruption during AST subtree mutation. | Atomic interning locks (`RwLock` + `AtomicU32`); strict `TypeId` unit test coverage across 0, 1, and many fields. |
+| **1. Type System & Arena Layout** | Racing registrations of one name; array index corruption during AST subtree mutation. | One `RwLock` over all registry state; only the registry creates `TypeId`s and only an `AstBuilder` creates an `AstBuffer`, and it validates the whole tree at once; unit test coverage across 0, 1, and many fields. |
 | **2. Parser** | Malformed input causing panics; imprecise error locations. | Source spans on every syntax node; tests over malformed input. |
 | **3. Type Checker** | Accepting ill-typed programs; disagreeing with the types of GP-built trees. | Positive and negative tests per construct, including direct and indirect call cycles; the checker's rules become the reference for GP tree validity. |
 | **4. Bytecode Compiler & VM Kernel** | Stack corruption; wrong static stack bounds; arithmetic errors panicking. | Explicit opcode bounds checking; checked arithmetic returning `VmError`; tests of computed stack depths; isolated VM unit testing. |
@@ -25,16 +25,16 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 ## Implementation Milestones
 
 ### Milestone 1: Core Type System & Vector Arena Layout (`carbide_types`, `carbide_ast`)
-**Focus**: Foundational type interning, new-types, and memory representation (Highest Risk).
+**Focus**: Foundational type registry, new-types, and memory representation (Highest Risk).
 
 - **Scope**:
   - Central `TypeRegistry` with 32-bit `TypeId` handles.
-  - Thread-safe concurrent tuple interning (`RwLock<HashMap<Vec<TypeId>, TypeId>>` + `AtomicU32`).
+  - Thread-safe registration of primitive, new-type, struct, and enum types (one `RwLock` over all registry state).
   - Unboxed transparent new-type storage.
-  - Arena-allocated AST node storage (`AstBuffer`, `Vec<AstNode>`).
+  - Arena-allocated AST node storage (`AstBuffer`, `Vec<AstNode>`), stored in post-order with a child count and subtree size per node, and built by an `AstBuilder`, which guarantees a tree no deeper than a fixed maximum.
 - **Expected Outcomes**:
-  - Thread-safe type interning verified under concurrent multi-threaded registration.
-  - Flat AST vector allocation with safe node handle indexing (`NodeId`).
+  - Thread-safe registration verified under concurrent multi-threaded registration of one name.
+  - Flat AST vector allocation with safe node handles (`NodeRef`), where a handle borrows its buffer, so it can only refer to a node of that buffer and cannot outlive an edit of it.
   - Unit tests covering cardinality edge cases (zero-field unit/structs, new-types, multi-field product types).
 
 ### Milestone 2: S-Expression Lexer & Parser (`carbide_parser`)
@@ -89,7 +89,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - End-to-end CLI tests covering successful runs and each class of error.
 
 ### Milestone 6: Collections (`carbide_types`, `carbide_parser`, `carbide_checker`, `carbide_compiler`, `carbide_vm`)
-**Focus**: Persistent collections and optional values.
+**Focus**: Persistent collections and optional values, and the interning of the types that they make.
 
 - **Decisions** (made before starting; see DESIGN.md §3.8):
   - Collections are built-in type constructors, not user-defined generics. Each instantiation, such as `(List Float64)`, is monomorphized to a ground `TypeId`.
@@ -97,11 +97,13 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Tuples are not part of the language yet. `Vector` is dropped: `List` is the one persistent sequence, and a cons list can be reconsidered when recursion arrives.
   - Operations that can find nothing (`get`, `first`, `last`) return `Option`; no new `VmError` is needed.
 - **Scope**:
+  - `TypeKind::List`, `Map`, `Set`, and `Option`, interned structurally by the registry: one table from each `TypeKind` to its `TypeId`, under the registry's existing `RwLock`, with a read-lock fast path and a second lookup under the write lock.
   - Type syntax `(List T)`, `(Map K V)`, `(Set T)`, `(Option T)`, and the values `(empty Type)`, `(list element...)`, `(Option::Some value)`, and `(Option::None Type)`.
   - Built-in operations `size`, `get`, `first`, `last`, `append`, `prepend`, `concat`, `insert`, `remove`, and `contains`, and `match` on `Option::Some` and `Option::None`.
   - `map` and `fold` taking a statically resolved function name (no `lambda` or function values), executed by loops with direct calls. Call cycle detection extended to `map` and `fold`.
   - Printing of collections in Carbide syntax.
 - **Expected Outcomes**:
+  - Concurrent interning of one type from several threads yields one `TypeId`.
   - Unit tests over empty, single-element, and multi-element collections, in every crate that gains behaviour.
   - End-to-end CLI tests that run programs using each collection.
 
@@ -199,6 +201,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 - **Key lookups without cloning**: `get`, `contains`, and `remove` on a map or set clone the key into an `OrderedValue` before looking it up. Borrowed lookup would avoid that, if profiling shows it matters.
 - **Recursive types through collections** (DESIGN.md §3.8): `(struct Node (children (List Node)))` is rejected today.
 - **Type names in rule errors**: `RuleError` shows types as `{:?}` of a `TypeId`, which prints an opaque number. Once a rule comes from a domain file (Milestone 11) and a type registry is at hand, the messages should name the types.
+- **Error handling**: errors in `carbide_ast` and `carbide_types` carry raw values, so a message shows `NodePosition(3)` or `Depth(256)` through `{:?}`. Once the errors of every crate are rendered for users (Milestone 5), decide on one approach: a `Display` for each such value, or errors that the CLI renders with the source span and type names at hand, as for the rule errors below.
 - **Generating `let`, `match`, and non-empty collections**: generation builds structs, enums, new-types, `Option`s, and empty collections (with `Vocabulary::with_types`), but not `let`, `match` (taking an enum apart), or collections with elements.
 - **Fallibility analysis**: inferring which expressions and functions can fail, so that simplification can preserve errors (DESIGN.md §5.5).
 

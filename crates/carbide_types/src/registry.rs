@@ -1,0 +1,266 @@
+use crate::error::TypeError;
+use crate::kind::{EnumDef, NewTypeDef, PrimitiveType, StructDef, TypeKind};
+use crate::name::TypeName;
+use crate::type_id::TypeId;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Every table of the registry. They are kept consistent with each other, so they are only ever
+/// changed together, by a method that runs under the registry's single write lock.
+struct RegistryState {
+    types: HashMap<TypeId, Arc<TypeKind>>,
+    named_types: HashMap<TypeName, TypeId>,
+    next_type_id: u32,
+}
+
+impl RegistryState {
+    fn new() -> Self {
+        let mut state: Self = Self {
+            types: HashMap::new(),
+            named_types: HashMap::new(),
+            next_type_id: TypeId::FIRST_DYNAMIC,
+        };
+        for primitive_type in PrimitiveType::ALL {
+            state.insert_primitive(primitive_type);
+        }
+        state
+    }
+
+    fn insert_primitive(&mut self, primitive_type: PrimitiveType) {
+        let type_id: TypeId = primitive_type.type_id();
+        self.types
+            .insert(type_id, Arc::new(TypeKind::Primitive(primitive_type)));
+        self.named_types.insert(TypeName::new(primitive_type.name()), type_id);
+    }
+
+    fn allocate_type_id(&mut self) -> TypeId {
+        let type_id: TypeId = TypeId::new(self.next_type_id);
+        self.next_type_id += 1;
+        type_id
+    }
+
+    /// Registers a named type. Fails, leaving the registry unchanged, if the name is taken.
+    ///
+    /// A type can only refer to types that already exist, because only the registry creates
+    /// `TypeId`s. A type can therefore never contain itself.
+    fn insert_named_type(&mut self, type_name: TypeName, type_kind: TypeKind) -> Result<TypeId, TypeError> {
+        if self.named_types.contains_key(&type_name) {
+            return Err(TypeError::TypeNameAlreadyRegistered(type_name));
+        }
+        let assigned_type_id: TypeId = self.allocate_type_id();
+        self.types.insert(assigned_type_id, Arc::new(type_kind));
+        self.named_types.insert(type_name, assigned_type_id);
+        Ok(assigned_type_id)
+    }
+}
+
+/// The set of all types known to a program.
+///
+/// All state lives behind one lock, and every method holds it for its whole operation, so a
+/// check and the change that depends on it can never be separated by another thread.
+pub struct TypeRegistry {
+    state: RwLock<RegistryState>,
+}
+
+impl TypeRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: RwLock::new(RegistryState::new()),
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, RegistryState> {
+        self.state.read().expect("registry lock poisoned")
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, RegistryState> {
+        self.state.write().expect("registry lock poisoned")
+    }
+
+    pub fn register_struct(&self, struct_definition: StructDef) -> Result<TypeId, TypeError> {
+        let struct_name: TypeName = TypeName::from(struct_definition.name());
+        self.write()
+            .insert_named_type(struct_name, TypeKind::Struct(struct_definition))
+    }
+
+    pub fn register_new_type(&self, new_type_definition: NewTypeDef) -> Result<TypeId, TypeError> {
+        let new_type_name: TypeName = TypeName::from(new_type_definition.name());
+        self.write()
+            .insert_named_type(new_type_name, TypeKind::NewType(new_type_definition))
+    }
+
+    pub fn register_enum(&self, enum_definition: EnumDef) -> Result<TypeId, TypeError> {
+        let enum_name: TypeName = TypeName::from(enum_definition.name());
+        self.write()
+            .insert_named_type(enum_name, TypeKind::Enum(enum_definition))
+    }
+
+    #[must_use]
+    pub fn find_type_id(&self, name: &str) -> Option<TypeId> {
+        self.read().named_types.get(&TypeName::new(name)).copied()
+    }
+
+    #[must_use]
+    pub fn get_kind(&self, type_id: TypeId) -> Option<Arc<TypeKind>> {
+        self.read().types.get(&type_id).map(Arc::clone)
+    }
+
+    #[must_use]
+    pub fn contains_type_id(&self, type_id: TypeId) -> bool {
+        self.read().types.contains_key(&type_id)
+    }
+}
+
+impl Default for TypeRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kind::{FieldDef, VariantDef};
+    use crate::name::{EnumName, FieldName, NewTypeName, StructName, VariantName};
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn test_primitive_initialization() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        assert_eq!(registry.find_type_id("Bool"), Some(TypeId::BOOL));
+        assert_eq!(registry.find_type_id("Float64"), Some(TypeId::F64));
+        assert_eq!(registry.find_type_id("String"), Some(TypeId::STRING));
+        assert!(registry.contains_type_id(TypeId::BOOL));
+    }
+
+    #[test]
+    fn test_register_struct_cardinality() {
+        let registry: TypeRegistry = TypeRegistry::new();
+
+        let empty_struct: StructDef = StructDef::new(StructName::new("EmptyUnit"), Vec::new());
+        let empty_id: TypeId = registry.register_struct(empty_struct).unwrap();
+        assert!(matches!(
+            registry.get_kind(empty_id).as_deref(),
+            Some(TypeKind::Struct(_))
+        ));
+
+        let single_field_struct: StructDef = StructDef::new(
+            StructName::new("Label"),
+            vec![FieldDef::new(FieldName::new("text"), TypeId::STRING)],
+        );
+        let single_field_id: TypeId = registry.register_struct(single_field_struct).unwrap();
+        assert_ne!(single_field_id, empty_id);
+
+        let point_struct: StructDef = StructDef::new(
+            StructName::new("Point3D"),
+            vec![
+                FieldDef::new(FieldName::new("x"), TypeId::F64),
+                FieldDef::new(FieldName::new("y"), TypeId::F64),
+                FieldDef::new(FieldName::new("z"), TypeId::F64),
+            ],
+        );
+        let point_id: TypeId = registry.register_struct(point_struct).unwrap();
+        assert_ne!(point_id, single_field_id);
+    }
+
+    #[test]
+    fn test_register_nested_new_types() {
+        let registry: TypeRegistry = TypeRegistry::new();
+
+        let uuid_id: TypeId = registry
+            .register_new_type(NewTypeDef::new("Uuid", TypeId::STRING))
+            .unwrap();
+        let user_id: TypeId = registry.register_new_type(NewTypeDef::new("UserId", uuid_id)).unwrap();
+
+        assert_ne!(uuid_id, TypeId::STRING);
+        assert_ne!(uuid_id, user_id);
+        assert_eq!(registry.find_type_id("UserId"), Some(user_id));
+        assert_eq!(
+            registry.get_kind(user_id).as_deref(),
+            Some(&TypeKind::NewType(NewTypeDef::new(NewTypeName::new("UserId"), uuid_id)))
+        );
+    }
+
+    #[test]
+    fn test_new_type_errors() {
+        let registry: TypeRegistry = TypeRegistry::new();
+
+        let duplicate: TypeError = registry
+            .register_new_type(NewTypeDef::new("Bool", TypeId::STRING))
+            .unwrap_err();
+        assert_eq!(duplicate, TypeError::TypeNameAlreadyRegistered(TypeName::new("Bool")));
+    }
+
+    #[test]
+    fn test_duplicate_type_name_error() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let first_struct: StructDef = StructDef::new(
+            StructName::new("Point"),
+            vec![FieldDef::new(FieldName::new("x"), TypeId::F64)],
+        );
+        let duplicate_struct: StructDef = StructDef::new(
+            StructName::new("Point"),
+            vec![FieldDef::new(FieldName::new("y"), TypeId::F64)],
+        );
+
+        assert!(registry.register_struct(first_struct).is_ok());
+        let error: TypeError = registry.register_struct(duplicate_struct).unwrap_err();
+        assert_eq!(error, TypeError::TypeNameAlreadyRegistered(TypeName::new("Point")));
+    }
+
+    #[test]
+    fn test_duplicate_enum_name_error() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let first_enum: EnumDef = EnumDef::new(EnumName::new("Status"), Vec::new());
+        let duplicate_enum: EnumDef = EnumDef::new(EnumName::new("Status"), Vec::new());
+
+        assert!(registry.register_enum(first_enum).is_ok());
+        let error: TypeError = registry.register_enum(duplicate_enum).unwrap_err();
+        assert_eq!(error, TypeError::TypeNameAlreadyRegistered(TypeName::new("Status")));
+    }
+
+    #[test]
+    fn test_register_enum_cardinality() {
+        let registry: TypeRegistry = TypeRegistry::new();
+
+        let enum_def: EnumDef = EnumDef::new(
+            EnumName::new("Shape"),
+            vec![
+                VariantDef::new(VariantName::new("Point"), Vec::new()),
+                VariantDef::new(VariantName::new("Circle"), vec![TypeId::F64]),
+                VariantDef::new(VariantName::new("Rectangle"), vec![TypeId::F64, TypeId::F64]),
+            ],
+        );
+
+        let enum_id: TypeId = registry.register_enum(enum_def.clone()).unwrap();
+        let kind: Arc<TypeKind> = registry.get_kind(enum_id).unwrap();
+        assert_eq!(*kind, TypeKind::Enum(enum_def));
+    }
+
+    #[test]
+    fn test_concurrent_registration_of_one_name_succeeds_once() {
+        const THREAD_COUNT: usize = 8;
+        let registry: Arc<TypeRegistry> = Arc::new(TypeRegistry::new());
+        let handles: Vec<thread::JoinHandle<Result<TypeId, TypeError>>> = (0..THREAD_COUNT)
+            .map(|_| {
+                let registry: Arc<TypeRegistry> = Arc::clone(&registry);
+                thread::spawn(move || registry.register_new_type(NewTypeDef::new("Shared", TypeId::STRING)))
+            })
+            .collect();
+        let results: Vec<Result<TypeId, TypeError>> =
+            handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+        let successes: Vec<&TypeId> = results.iter().filter_map(|result| result.as_ref().ok()).collect();
+        assert_eq!(successes.len(), 1);
+        assert_eq!(registry.find_type_id("Shared"), Some(*successes[0]));
+        let failures: usize = results.iter().filter(|result| result.is_err()).count();
+        assert_eq!(failures, THREAD_COUNT - 1);
+    }
+
+    #[test]
+    fn test_type_registry_default() {
+        let registry: TypeRegistry = TypeRegistry::default();
+        assert!(registry.contains_type_id(TypeId::BOOL));
+    }
+}

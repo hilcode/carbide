@@ -143,7 +143,7 @@ A new-type has no fields, so the only way to reach the wrapped value is to match
   line.start.x                           # the field `x` of `line.start`
   ```
   The form is `variable.field(.field)*`, written without whitespace. Unlike in Haskell, `.` is not a function or operator but part of the syntax. Only a variable can start an access, so the result of an expression must first be bound with `let`, and a field cannot be called.
-- **Cycle Prevention**: The `TypeRegistry` validates type definitions during loading to disallow infinitely sized recursive structures (e.g., `(struct Node (next Node))`). A type that contains itself through a collection, such as `(struct Node (children (List Node)))`, is rejected for now as well, because such a type is only useful with recursion (§3.7).
+- **Cycle Prevention**: Only the `TypeRegistry` creates `TypeId`s, and a type can refer only to types already registered, so a type cannot contain itself (e.g., `(struct Node (next Node))`) and there are no forward references. A type that contains itself through a collection, such as `(struct Node (children (List Node)))`, is rejected for now as well, because such a type is only useful with recursion (§3.7).
 
 
 ### 3.4 Central `TypeRegistry` & 32-bit `TypeId`
@@ -152,46 +152,27 @@ Every distinct type in Carbide—primitives, ADTs, and the built-in collection a
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeId(u32);
-
-impl TypeId {
-    pub fn new(value: u32) -> Self {
-        Self(value)
-    }
-
-    pub fn value(self) -> u32 {
-        self.0
-    }
-}
 ```
 
+There is exactly one `TypeRegistry` in a program, so every `TypeId` comes from it and refers to a type in it; nothing checks that a `TypeId` belongs to a particular registry. Only the `TypeRegistry` creates `TypeId`s, and the number inside is not accessible: the registry looks types up by `TypeId`, and a `TypeId` is otherwise only compared and copied. The primitive types have the constants `TypeId::UNIT`, `TypeId::BOOL`, and so on.
+
 #### Ground Type Monomorphization
-To guarantee $O(1)$ type matching during STGP crossover without runtime unification overhead, **generic container instantiations are monomorphized into ground types** during domain library loading. For example, `(List Float64)` and `(List UserId)` receive distinct, monomorphized `TypeId` values (`TypeId::new(101)` and `TypeId::new(102)`). Un-instantiated generic parameters do not exist in candidate programs during GP runs.
+To guarantee $O(1)$ type matching during STGP crossover without runtime unification overhead, **generic container instantiations are monomorphized into ground types** during domain library loading. For example, `(List Float64)` and `(List UserId)` receive distinct, monomorphized `TypeId` values. Un-instantiated generic parameters do not exist in candidate programs during GP runs.
 
-#### Thread-Safe `TypeRegistry` & Concurrent Tuple Interning
-The registry interns anonymous tuples (e.g. `(Tuple Float64 Bool)`), which are meant for candidate body expressions; the language does not expose them yet (§3.8). Dynamic tuple creation during population seeding or mutation is thread-safe and non-blocking:
+#### Thread-Safe `TypeRegistry` & Concurrent Interning
+Container types such as `(List Float64)` are interned: dynamic registration during population seeding or mutation is thread-safe, and a type that already exists is found under a read lock.
 
-1. **Structural Tuple Interning**: A tuple type is uniquely identified by its ordered sequence of field `TypeId`s: `Tuple([TypeId_1, TypeId_2, ...])`.
-2. **Concurrent `TypeRegistry`**: The `TypeRegistry` maintains a thread-safe intern table (`RwLock<HashMap<Vec<TypeId>, TypeId>>`) with an `AtomicU32` ID counter:
+1. **Structural Interning**: A container type is uniquely identified by its kind and the `TypeId`s of its parameters, for example `List(TypeId_1)` or `Map(TypeId_1, TypeId_2)`. The registry keeps one table from each such `TypeKind` to its `TypeId`.
+2. **One Lock**: All of the registry's tables, and the counter that hands out the next `TypeId`, live in one struct behind one `RwLock`, so they cannot disagree. A lookup first takes the read lock; only a new type takes the write lock, and it looks again there, because another thread may have registered the type in the meantime:
    ```rust
-   pub struct TypeRegistry {
-       tuples: RwLock<HashMap<Vec<TypeId>, TypeId>>,
-       next_type_id: AtomicU32,
-   }
-
-   impl TypeRegistry {
-       pub fn get_or_register_tuple(&self, fields: &[TypeId]) -> TypeId {
-           // Fast lock-free read path
-           if let Some(&id) = self.tuples.read().get(fields) {
-               return id;
-           }
-           // Write path only for brand-new tuple combinations
-           let mut map = self.tuples.write();
-           *map.entry(fields.to_vec())
-               .or_insert_with(|| TypeId::new(self.next_type_id.fetch_add(1, Ordering::Relaxed)))
+   fn get_or_register(&self, type_kind: TypeKind) -> TypeId {
+       if let Some(&existing_type_id) = self.read().interned_types.get(&type_kind) {
+           return existing_type_id;
        }
+       self.write().intern(type_kind) // looks up again, then allocates
    }
    ```
-3. **Cross-Candidate Uniformity**: Because interning is deterministic and shared across threads, any candidate AST in the population that creates or expects `(Tuple Float64 Bool)` receives the exact same `TypeId` handle (`TypeId::new(105)`).
+3. **Cross-Candidate Uniformity**: Because interning is deterministic and shared across threads, any candidate AST in the population that creates or expects `(List Float64)` receives the exact same `TypeId` handle.
 4. **Parallel AST Mutation**: Population generation, mutation, and compilation run 100% concurrently across Rayon worker threads without blocking or requiring serial execution.
 
 
@@ -200,8 +181,6 @@ The registry interns anonymous tuples (e.g. `(Tuple Float64 Bool)`), which are m
 A domain definition file (`library.cb`) defines available building blocks and specifies the target candidate prototype signature using `function-target`.
 
 The candidate `main` function **must return a named type** (e.g. primitive `Float64`/`Bool`, named `struct`, named `enum`, or explicit collection such as `(List T)`). 
-
-> **Design Rule**: Anonymous `(Tuple ...)` types are forbidden as top-level `main` return types to enforce self-documenting domain boundaries and clean 1-to-1 Rust mapping. Once the language has them (§3.8), anonymous tuples remain fully supported *inside* candidate body expressions for local intermediate calculations.
 
 ```lisp
 # library.cb - Complete Domain Specification
@@ -337,22 +316,28 @@ Instead of recursive heap pointers (`Box<Node>`), a candidate Carbide program is
 
 ```rust
 pub struct AstBuffer {
-    nodes: Vec<AstNode>,
-    root: NodeId,
+    nodes: Vec<AstNode>, // In post-order: children come before their parents, so the root is the last node
+    depth: Depth,
 }
 
 pub struct AstNode {
-    type_id: TypeId,       // 4 bytes: Self-typed for O(1) crossover matching
-    kind: NodeKind,        // Literal, Variable, Call, Match, ...
-    children: SmallVec<[NodeId; 2]>, // Array index handles into arena
+    type_id: TypeId,           // Self-typed for O(1) crossover matching
+    kind: NodeKind,            // Literal, Variable, Call, Match, ...
+    child_count: ChildCount,   // How many of the nodes just before this one are its children
+    subtree_size: SubtreeSize, // The subtree is the run of this many nodes that ends at this node
 }
 ```
 
+A node stores no child handles. Because the nodes are in post-order, a node's last child is the node just before it, and each earlier child is the node just before the subtree of the child after it, so the children are found by walking back with `subtree_size`.
+
+An `AstBuilder` is given `NodeSpec`s (a type, a kind, and a child count) in post-order, and `finish` is the only place that turns them into a buffer. It checks that they form exactly one tree, and fills in the subtree sizes. So an `AstBuffer` is always a tree, with no cycles, no shared nodes, no dangling references, and no nodes that are not part of the tree. It is also at most `Depth::MAXIMUM` levels deep, which bounds the recursion of everything that walks it.
+
+Code outside the crate reaches a node only through a `NodeRef`, which borrows its buffer, so it cannot outlive the buffer, and a buffer refuses a `NodeRef` that belongs to another buffer. Extracting or replacing a subtree takes `&self` and returns a new buffer, built through the same validation, so an error or a later edit never leaves a reference dangling or the original changed.
 
 ### Benefits for Genetic Programming:
 1. **Cache-Coherent Memory**: Scanning nodes in a candidate tree hits contiguous L1/L2 CPU cache lines.
-2. **Instant Crossover & Cloning**: Cloning or copying a candidate tree is a single vector slice copy.
-3. **No Lifetime Friction**: `NodeId = u32` avoids Rust lifetime and borrow-checker friction.
+2. **Cheap Crossover & Cloning**: Cloning a candidate tree is a single vector copy, and a subtree is a contiguous slice, so extracting or replacing one is a slice copy plus one linear validation pass.
+3. **Handles That Cannot Go Stale**: A `NodeRef` borrows its buffer, and edits return a new buffer, so a handle can never refer to a node that an edit has moved or removed.
 
 ---
 
