@@ -73,7 +73,10 @@ Carbide primitives mirror Rust's core bit-width types. Literals carry explicit o
 * Integers may be written in binary (`0b1010u8`), octal (`0o17i32`), or hexadecimal (`0xFFu8`). The value must fit the type, so `0xFFi8` is out of range and `-0x80i8` is not.
 * Digits may be separated by `_` after the first (`1_000_000i64`, `0b1111_0000u8`).
 * Floats are decimal, may have an exponent (`1e-3f64`), and may omit the fraction (`2f64`). A fraction needs digits on both sides of the point: `0.5f64`, not `.5f64`.
-* String and character literals support the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, and `\u{...}`. They may not contain a raw line break.
+* String and character literals support the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, and `\u{...}`. They may not contain a raw line feed.
+* A string or character literal must be followed by whitespace, a parenthesis, or the end of the text, as a word is: `"a"b` and `"a""b"` are errors.
+* Lists may nest at most 256 deep by default, and a field access may chain at most as many fields (`NestingLimit`); the two limits are independent, so a field access inside the deepest list may reach about twice that depth. Deeper input is a parse error, because the parser and everything that walks the syntax tree recurse once per level.
+* Whitespace is any Unicode whitespace, and a `#` comment runs to the end of the line.
 * Names consist of letters, digits, and `_ - + * / % < > = ! ?`.
 * Types and constructors start with an uppercase letter, including the primitive types; nothing else does. Struct, enum, and variant names are therefore capitalized, while function, field, parameter, and variable names are not. Literal suffixes are part of the literal and stay short: `i32` marks an `Int32`, `u8` a `Word8`, and `f64` a `Float64`.
 * The only qualified name is an enum constructor, such as `Shape::Circle`.
@@ -142,7 +145,7 @@ A new-type has no fields, so the only way to reach the wrapped value is to match
   ```lisp
   line.start.x                           # the field `x` of `line.start`
   ```
-  The form is `variable.field(.field)*`, written without whitespace. Unlike in Haskell, `.` is not a function or operator but part of the syntax. Only a variable can start an access, so the result of an expression must first be bound with `let`, and a field cannot be called.
+  The form is `variable.field(.field)*`, written without whitespace. Unlike in Haskell, `.` is not a function or operator but part of the syntax. Only a variable can start an access (`Color.x` is an error, since only types and constructors are capitalized), so the result of an expression must first be bound with `let`, and a field cannot be called.
 - **Cycle Prevention**: Only the `TypeRegistry` creates `TypeId`s, and a type can refer only to types already registered, so a type cannot contain itself (e.g., `(struct Node (next Node))`) and there are no forward references. A type that contains itself through a collection, such as `(struct Node (children (List Node)))`, is rejected for now as well, because such a type is only useful with recursion (§3.7).
 
 
