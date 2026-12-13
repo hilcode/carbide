@@ -1,0 +1,16 @@
+[package]
+name = "carbide_checker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+carbide_types = { path = "../carbide_types" }
+carbide_ast = { path = "../carbide_ast" }
+carbide_parser = { path = "../carbide_parser" }
+smol_str.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+carbide_types = { path = "../carbide_types", features = ["test-support"] }
+carbide_ast = { path = "../carbide_ast", features = ["test-support"] }

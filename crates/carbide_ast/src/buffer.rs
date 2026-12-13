@@ -171,7 +171,7 @@ impl AstBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::callee::Builtin;
+    use crate::builtin::Builtin;
     use crate::kind::NodeKind;
     use crate::literal::LiteralValue;
 

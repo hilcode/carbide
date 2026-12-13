@@ -2,6 +2,7 @@ use crate::error::TypeError;
 use crate::kind::{EnumDef, NewTypeDef, PrimitiveType, StructDef, TypeKind};
 use crate::name::TypeName;
 use crate::type_id::TypeId;
+use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -51,6 +52,16 @@ impl RegistryState {
         self.types.insert(assigned_type_id, Arc::new(type_kind));
         self.named_types.insert(type_name, assigned_type_id);
         Ok(assigned_type_id)
+    }
+
+    fn render_type_name(&self, type_identifier: TypeId) -> Option<SmolStr> {
+        let rendered: String = match &**self.types.get(&type_identifier)? {
+            TypeKind::Primitive(primitive_type) => primitive_type.name().to_string(),
+            TypeKind::NewType(definition) => definition.name().to_string(),
+            TypeKind::Struct(definition) => definition.name().to_string(),
+            TypeKind::Enum(definition) => definition.name().to_string(),
+        };
+        Some(SmolStr::new(rendered))
     }
 }
 
@@ -106,6 +117,13 @@ impl TypeRegistry {
         self.read().types.get(&type_id).map(Arc::clone)
     }
 
+    /// How source text writes `type_identifier`, or `None` if the registry does not know it.
+    #[must_use]
+    pub fn type_name(&self, type_identifier: TypeId) -> Option<SmolStr> {
+        let state: RwLockReadGuard<'_, RegistryState> = self.read();
+        state.render_type_name(type_identifier)
+    }
+
     #[must_use]
     pub fn contains_type_id(&self, type_id: TypeId) -> bool {
         self.read().types.contains_key(&type_id)
@@ -125,6 +143,34 @@ mod tests {
     use crate::name::{EnumName, FieldName, NewTypeName, StructName, VariantName};
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn test_type_names() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let point: TypeId = registry.register_struct(StructDef::new("Point", Vec::new())).unwrap();
+        let shape: TypeId = registry.register_enum(EnumDef::new("Shape", Vec::new())).unwrap();
+        let user_id: TypeId = registry
+            .register_new_type(NewTypeDef::new("UserId", TypeId::STRING))
+            .unwrap();
+        let expected: Vec<(TypeId, &str)> = vec![
+            (TypeId::F64, "Float64"),
+            (point, "Point"),
+            (shape, "Shape"),
+            (user_id, "UserId"),
+        ];
+        for (type_identifier, name) in expected {
+            assert_eq!(registry.type_name(type_identifier), Some(SmolStr::new(name)));
+        }
+
+        let other_registry: TypeRegistry = TypeRegistry::new();
+        let mut foreign: TypeId = TypeId::UNIT;
+        for index in 0..32 {
+            foreign = other_registry
+                .register_struct(StructDef::new(SmolStr::new(format!("Foreign{index}")), Vec::new()))
+                .unwrap();
+        }
+        assert_eq!(registry.type_name(foreign), None);
+    }
 
     #[test]
     fn test_primitive_initialization() {

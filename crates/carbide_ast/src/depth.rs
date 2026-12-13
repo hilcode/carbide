@@ -1,3 +1,5 @@
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
 /// How many levels a tree has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Depth(u32);
@@ -20,9 +22,21 @@ impl Depth {
     }
 }
 
+impl Display for Depth {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        write!(formatter, "{}", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Depth;
+
+    #[test]
+    fn test_display_is_the_number_of_levels() {
+        assert_eq!(Depth::MAXIMUM.to_string(), "256");
+        assert_eq!(Depth::EMPTY.to_string(), "0");
+    }
 
     #[test]
     fn test_with_parent_stops_at_maximum() {

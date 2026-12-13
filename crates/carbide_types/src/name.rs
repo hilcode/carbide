@@ -23,6 +23,12 @@ macro_rules! define_name {
             }
         }
 
+        impl PartialEq<str> for $name {
+            fn eq(&self, other: &str) -> bool {
+                self.0 == other
+            }
+        }
+
         impl From<&str> for $name {
             fn from(name: &str) -> Self {
                 Self::new(name)
@@ -78,6 +84,8 @@ mod tests {
         assert_eq!(name, from_smol);
         assert_ne!(name, ExampleName::from("Point3D"));
         assert_eq!(name.as_str(), "Point2D");
+        assert!(name == *"Point2D");
+        assert!(name != *"Point3D");
         assert_eq!(format!("{name}"), "Point2D");
     }
 

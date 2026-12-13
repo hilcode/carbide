@@ -3,6 +3,7 @@ members = [
     "crates/carbide_types",
     "crates/carbide_ast",
     "crates/carbide_parser",
+    "crates/carbide_checker",
     "crates/carbide_cli",
 ]
 resolver = "2"

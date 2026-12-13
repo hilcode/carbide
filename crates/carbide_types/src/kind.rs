@@ -11,7 +11,8 @@ macro_rules! define_primitive_types {
         }
 
         impl PrimitiveType {
-            pub(crate) const ALL: [Self; [$(Self::$variant),+].len()] = [$(Self::$variant),+];
+            /// Every primitive type, in the order of their type identifiers.
+            pub const ALL: [Self; [$(Self::$variant),+].len()] = [$(Self::$variant),+];
 
             #[must_use]
             pub const fn type_id(self) -> TypeId {
@@ -20,7 +21,7 @@ macro_rules! define_primitive_types {
 
             /// The name that source code uses for the type.
             #[must_use]
-            pub(crate) const fn name(self) -> &'static str {
+            pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name),+
                 }
@@ -50,6 +51,29 @@ define_primitive_types! {
     F64 => F64, "Float64";
     Char => CHAR, "Char";
     String => STRING, "String";
+}
+
+impl PrimitiveType {
+    /// The primitive type with this identifier, or `None` if it identifies some other type.
+    #[must_use]
+    pub fn from_type_id(type_id: TypeId) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|primitive_type: &Self| primitive_type.type_id() == type_id)
+    }
+
+    /// Whether this is an integer or floating-point type.
+    #[must_use]
+    pub const fn is_numeric(self) -> bool {
+        !matches!(self, Self::Unit | Self::Bool | Self::Char | Self::String)
+    }
+
+    /// Whether this is a floating-point type.
+    #[must_use]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -177,15 +201,19 @@ impl EnumDef {
         &self.variants
     }
 
+    /// The variants, each with its index.
+    pub fn indexed_variants(&self) -> impl Iterator<Item = (VariantIndex, &VariantDef)> {
+        self.variants.iter().enumerate().map(|(position, variant)| {
+            let variant_index: u32 = u32::try_from(position).expect("an enum has fewer than 2^32 variants");
+            (VariantIndex(variant_index), variant)
+        })
+    }
+
     #[must_use]
     pub fn variant_index(&self, variant_name: &VariantName) -> Option<VariantIndex> {
-        let position: usize = self
-            .variants
-            .iter()
-            .position(|variant| variant.name() == variant_name)?;
-        Some(VariantIndex(
-            u32::try_from(position).expect("an enum has fewer than 2^32 variants"),
-        ))
+        self.indexed_variants()
+            .find(|(_, variant)| variant.name() == variant_name)
+            .map(|(variant_index, _)| variant_index)
     }
 
     /// The variant at `variant_index`, or `None` if the index came from another enum with more variants.
@@ -225,6 +253,34 @@ mod tests {
             .map(|primitive_type| primitive_type.name())
             .collect();
         assert_eq!(names.len(), PrimitiveType::ALL.len());
+    }
+
+    #[test]
+    fn test_primitive_classification() {
+        for primitive_type in PrimitiveType::ALL {
+            assert_eq!(
+                PrimitiveType::from_type_id(primitive_type.type_id()),
+                Some(primitive_type)
+            );
+        }
+        assert_eq!(PrimitiveType::from_type_id(TypeId::new(TypeId::FIRST_DYNAMIC)), None);
+        let numeric: Vec<PrimitiveType> = PrimitiveType::ALL
+            .iter()
+            .copied()
+            .filter(|primitive_type: &PrimitiveType| primitive_type.is_numeric())
+            .collect();
+        assert_eq!(numeric.len(), 12);
+        assert!(PrimitiveType::F32.is_float() && PrimitiveType::F64.is_float());
+        assert!(!PrimitiveType::I32.is_float() && !PrimitiveType::Char.is_float());
+    }
+
+    #[test]
+    fn test_primitive_names() {
+        assert_eq!(PrimitiveType::Unit.name(), "()");
+        assert_eq!(PrimitiveType::I32.name(), "Int32");
+        assert_eq!(PrimitiveType::U8.name(), "Word8");
+        assert_eq!(PrimitiveType::F64.name(), "Float64");
+        assert_eq!(PrimitiveType::String.name(), "String");
     }
 
     #[test]
@@ -273,6 +329,11 @@ mod tests {
             &VariantName::new("Some")
         );
         assert_eq!(enum_definition.variant_index(&VariantName::new("Missing")), None);
+        let indexed: Vec<(VariantIndex, &str)> = enum_definition
+            .indexed_variants()
+            .map(|(variant_index, variant)| (variant_index, variant.name().as_str()))
+            .collect();
+        assert_eq!(indexed, vec![(none_index, "None"), (some_index, "Some")]);
 
         let empty_enum: EnumDef = EnumDef::new(EnumName::new("Never"), Vec::new());
         assert_eq!(empty_enum.variant(some_index), None);

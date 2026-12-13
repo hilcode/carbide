@@ -6,10 +6,17 @@ impl ChildCount {
     pub const NONE: Self = Self(0);
     pub const ONE: Self = Self(1);
     pub const TWO: Self = Self(2);
+    pub const THREE: Self = Self(3);
 
     #[must_use]
     pub const fn new(count: u32) -> Self {
         Self(count)
+    }
+
+    /// The count of the children in a collection of `len`.
+    #[must_use]
+    pub fn of_len(len: usize) -> Self {
+        Self(u32::try_from(len).expect("a node has fewer than 2^32 children"))
     }
 
     /// The count with one child fewer, or `None` if there are no children. Loops that visit the children
