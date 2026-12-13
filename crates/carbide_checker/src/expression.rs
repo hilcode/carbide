@@ -4,7 +4,7 @@ use crate::collection_builtin::CollectionBuiltins;
 use crate::constructor::{option_variant_index, ResolvedConstructor, SOME};
 use crate::error::{CheckError, CheckErrorKind};
 use crate::exhaustiveness::Exhaustiveness;
-use crate::function_table::{FunctionSignature, FunctionTable};
+use crate::function_table::{FunctionSignature, FunctionTable, Implementation};
 use crate::pattern::{CheckedPattern, PatternChecker};
 use crate::type_lookup::TypeLookup;
 use carbide_ast::{
@@ -199,16 +199,21 @@ impl<'context> BodyChecker<'context> {
             let argument_type_id: TypeId = self.check_expression(argument)?;
             self.expect_type(argument_type_id, parameter.type_id(), argument.span())?;
         }
-        self.call_sites.push(CallSite::new(
-            self.caller.clone(),
-            function.item().clone(),
-            function.span(),
-        ));
-        self.push(NodeSpec::function_call(
-            function.item().clone(),
-            signature.return_type_id(),
-            ChildCount::of_len(arguments.len()),
-        ));
+        let return_type_id: TypeId = signature.return_type_id();
+        let argument_count: ChildCount = ChildCount::of_len(arguments.len());
+        let spec: NodeSpec = match signature.implementation() {
+            Implementation::Program => {
+                self.call_sites.push(CallSite::new(
+                    self.caller.clone(),
+                    function.item().clone(),
+                    function.span(),
+                ));
+                NodeSpec::function_call(function.item().clone(), return_type_id, argument_count)
+            }
+            // A host function cannot call back into the program, so it cannot be part of a cycle.
+            Implementation::Host => NodeSpec::host_call(function.item().clone(), return_type_id, argument_count),
+        };
+        self.push(spec);
         Ok(signature.return_type_id())
     }
 
@@ -418,15 +423,19 @@ impl<'context> BodyChecker<'context> {
                 );
                 return Err(Self::invalid_function(function, reason));
             }
-            self.call_sites.push(CallSite::new(
-                self.caller.clone(),
-                function.item().clone(),
-                function.span(),
-            ));
-            return Ok((
-                FunctionReference::Defined(function.item().clone()),
-                signature.return_type_id(),
-            ));
+            let reference: FunctionReference<O> = match signature.implementation() {
+                Implementation::Program => {
+                    self.call_sites.push(CallSite::new(
+                        self.caller.clone(),
+                        function.item().clone(),
+                        function.span(),
+                    ));
+                    FunctionReference::Defined(function.item().clone())
+                }
+                // A host function cannot call back into the program, so it cannot be part of a cycle.
+                Implementation::Host => FunctionReference::Host(function.item().clone()),
+            };
+            return Ok((reference, signature.return_type_id()));
         }
         let operator: Operator = match Builtin::from_name(function.item()) {
             Some(Builtin::Operator(operator)) => operator,
@@ -967,7 +976,8 @@ mod tests {
     mod collections {
         use crate::error::CheckErrorKind;
         use crate::test_support::{
-            check_source, collection_error, collection_source, error_kind, module, module_with_collection_body,
+            call_sites_of, check_source, collection_error, collection_source, error_kind, module,
+            module_with_collection_body,
         };
         use carbide_ast::{
             AstBuffer, BinaryOperator, Builtin, Callee, CollectionOperation, FunctionReference, HigherOrder, Module,
@@ -1303,6 +1313,70 @@ mod tests {
                     function: FunctionReference::Operator(UnaryOperator::SquareRoot)
                 }
             );
+        }
+
+        #[test]
+        fn test_host_functions_can_be_given_to_map_and_fold() {
+            let declarations: &str = "(function-host half ((x Float64)) Float64) \
+                 (function-host add ((a Float64) (b Float64)) Float64) \
+                 (function-host total ((sum Float64) (key Int32) (value Float64)) Float64)";
+            let mapped: Module = module(&format!(
+                "{declarations} (function main () (List Float64) (map half (list 1.0f64)))"
+            ));
+            assert_eq!(
+                root_kind(&mapped),
+                NodeKind::Map {
+                    function: FunctionReference::Host("half".into())
+                }
+            );
+            let folded: Module = module(&format!(
+                "{declarations} (function main () Float64 (fold add 0.0f64 (list 1.0f64)))"
+            ));
+            assert_eq!(
+                root_kind(&folded),
+                NodeKind::Fold {
+                    function: FunctionReference::Host("add".into())
+                }
+            );
+            module(&format!(
+                "{declarations} (function main () Float64 \
+                 (fold total 0.0f64 (insert (empty (Map Int32 Float64)) 1i32 2.0f64)))"
+            ));
+        }
+
+        #[test]
+        fn test_host_functions_given_to_map_and_fold_are_type_checked() {
+            assert_eq!(
+                error_kind(
+                    "(function-host half ((x Int32)) Float64) \
+                     (function main () (List Float64) (map half (list 1.0f64)))"
+                ),
+                invalid_function("half", "it takes `Int32` but is given `Float64`")
+            );
+            assert_eq!(
+                error_kind(
+                    "(function-host add ((a Float64) (b Float64)) Int32) \
+                     (function main () Float64 (fold add 0.0f64 (list 1.0f64)))"
+                ),
+                invalid_function(
+                    "add",
+                    "it returns `Int32`, but the accumulated value has type `Float64`"
+                )
+            );
+        }
+
+        #[test]
+        fn test_host_functions_in_map_and_fold_are_not_call_sites() {
+            let declarations: &str = "(function-host half ((x Float64)) Float64) \
+                 (function-host add ((a Float64) (b Float64)) Float64) \
+                 (function square ((x Float64)) Float64 (* x x))";
+            let mapped: String = format!("{declarations} (function main () (List Float64) (map half (list 1.0f64)))");
+            assert_eq!(call_sites_of(&mapped, "main").len(), 0);
+            let folded: String = format!("{declarations} (function main () Float64 (fold add 0.0f64 (list 1.0f64)))");
+            assert_eq!(call_sites_of(&folded, "main").len(), 0);
+            let program: String =
+                format!("{declarations} (function main () (List Float64) (map square (list 1.0f64)))");
+            assert_eq!(call_sites_of(&program, "main").len(), 1);
         }
 
         #[test]

@@ -15,3 +15,4 @@ thiserror.workspace = true
 carbide_types = { path = "../carbide_types", features = ["test-support"] }
 carbide_parser = { path = "../carbide_parser" }
 carbide_checker = { path = "../carbide_checker" }
+smol_str.workspace = true

@@ -74,6 +74,7 @@ dependencies = [
  "carbide_types",
  "carbide_vm",
  "imbl",
+ "smol_str",
  "thiserror",
 ]
 

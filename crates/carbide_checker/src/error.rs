@@ -91,6 +91,14 @@ pub enum CheckErrorKind {
         function_name: FunctionName,
         parameter_name: VariableName,
     },
+    #[error(
+        "Host function `{function_name}` cannot use the type `{type_name}`: only primitive types, and new-types of \
+         them, can cross to the host"
+    )]
+    UnsupportedHostType {
+        function_name: FunctionName,
+        type_name: SmolStr,
+    },
     #[error("Variable `{0}` is not defined")]
     UnknownVariable(VariableName),
     #[error("Variable `{0}` is already defined, and a name cannot be defined twice at once")]

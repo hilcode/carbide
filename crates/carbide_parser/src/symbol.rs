@@ -14,6 +14,7 @@ pub enum Keyword {
     Struct,
     Enum,
     Function,
+    FunctionHost,
     Let,
     If,
     Match,
@@ -21,11 +22,12 @@ pub enum Keyword {
 }
 
 impl Keyword {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::NewType,
         Self::Struct,
         Self::Enum,
         Self::Function,
+        Self::FunctionHost,
         Self::Let,
         Self::If,
         Self::Match,
@@ -39,6 +41,7 @@ impl Keyword {
             Self::Struct => "struct",
             Self::Enum => "enum",
             Self::Function => "function",
+            Self::FunctionHost => "function-host",
             Self::Let => "let",
             Self::If => "if",
             Self::Match => "match",

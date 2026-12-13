@@ -17,7 +17,7 @@ pub enum NodeKind {
     },
     /// Children: the condition, the consequent, and the alternative.
     IfBranch,
-    /// A call of a function of the module or of a built-in function. Children: the arguments.
+    /// A call of a function of the module, a host function, or a built-in function. Children: the arguments.
     Call {
         callee: Callee,
     },

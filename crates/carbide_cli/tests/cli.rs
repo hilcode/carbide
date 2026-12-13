@@ -446,3 +446,68 @@ fn test_run_orders_the_keys_of_sets_and_maps_by_structure() {
         );
     }
 }
+
+#[test]
+fn test_check_accepts_host_functions() {
+    let outcome: Outcome = carbide(
+        "check",
+        "host_check",
+        "(function-host distance ((x Float64) (y Float64)) Float64) \
+         (function main () Float64 (distance 1.0f64 2.0f64))",
+    );
+    assert_eq!(
+        (outcome.exit_code, outcome.stdout.as_str(), outcome.stderr.as_str()),
+        (0, "", "")
+    );
+}
+
+#[test]
+fn test_run_ignores_host_functions_that_the_program_does_not_call() {
+    assert_run(
+        "host_unused",
+        "(function-host distance ((x Float64) (y Float64)) Float64) (function main () Int32 7i32)",
+        "7i32",
+    );
+}
+
+#[test]
+fn test_run_reports_a_host_function_that_nobody_provides() {
+    let outcome: Outcome = carbide(
+        "run",
+        "host_unbound",
+        "(function-host distance ((x Float64) (y Float64)) Float64) \
+         (function main () Float64 (distance 1.0f64 2.0f64))",
+    );
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        outcome.stderr,
+        "program.cb: error: runtime error: Host function `distance` is not registered\n"
+    );
+}
+
+#[test]
+fn test_host_function_errors_are_reported_with_a_location() {
+    let outcome: Outcome = carbide(
+        "check",
+        "host_type_error",
+        "(function-host distance ((x Float64)) Float64)\n(function main () Float64 (distance true))",
+    );
+    assert_eq!(outcome.exit_code, 1);
+    assert!(outcome.stderr.starts_with("program.cb:2:"), "{}", outcome.stderr);
+}
+
+#[test]
+fn test_host_functions_cannot_use_collections() {
+    let outcome: Outcome = carbide(
+        "check",
+        "host_collection",
+        "(function-host path () (List Float64))\n(function main () Int32 1i32)",
+    );
+    assert_eq!(outcome.exit_code, 1);
+    assert!(outcome.stderr.starts_with("program.cb:1:"), "{}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("cannot use the type `(List Float64)`"),
+        "{}",
+        outcome.stderr
+    );
+}

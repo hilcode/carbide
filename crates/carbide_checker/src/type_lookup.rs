@@ -138,6 +138,16 @@ impl<'registry> TypeLookup<'registry> {
             .expect("type identifiers handed out by the checker are registered")
     }
 
+    /// Whether a host function can take or return the type `type_id`: a primitive type, or a new-type of one. The VM
+    /// cannot yet check the contents of structs, enums, and collections.
+    pub(crate) fn is_host_type(self, type_id: TypeId) -> bool {
+        match &*self.kind_of(type_id) {
+            TypeKind::Primitive(_) => true,
+            TypeKind::NewType(definition) => self.is_host_type(definition.wrapped_type_id()),
+            _ => false,
+        }
+    }
+
     /// How source text writes a type that comes from this registry.
     pub(crate) fn name_of(self, type_id: TypeId) -> SmolStr {
         self.registry

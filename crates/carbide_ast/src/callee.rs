@@ -6,6 +6,8 @@ use crate::name::FunctionName;
 pub enum Callee {
     /// A function that the module defines.
     Function(FunctionName),
+    /// A host function that the module declares and the embedding host implements.
+    Host(FunctionName),
     Operator(Operator),
     Collection(CollectionOperation),
 }
@@ -16,5 +18,7 @@ pub enum Callee {
 pub enum FunctionReference<O> {
     /// A function that the module defines.
     Defined(FunctionName),
+    /// A host function that the module declares.
+    Host(FunctionName),
     Operator(O),
 }

@@ -76,11 +76,45 @@ impl FunctionDefinition {
     }
 }
 
-/// A program: its type definitions and its functions.
+/// A function that the embedding host implements. It has a signature but no body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFunctionDefinition {
+    name: FunctionName,
+    parameters: Vec<ParameterDefinition>,
+    return_type_id: TypeId,
+}
+
+impl HostFunctionDefinition {
+    pub fn new(name: impl Into<FunctionName>, parameters: Vec<ParameterDefinition>, return_type_id: TypeId) -> Self {
+        Self {
+            name: name.into(),
+            parameters,
+            return_type_id,
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &FunctionName {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn parameters(&self) -> &[ParameterDefinition] {
+        &self.parameters
+    }
+
+    #[must_use]
+    pub fn return_type_id(&self) -> TypeId {
+        self.return_type_id
+    }
+}
+
+/// A program: its type definitions, its functions, and the host functions that it declares.
 pub struct Module {
     registry: TypeRegistry,
     defined_type_ids: Vec<TypeId>,
     functions: Vec<FunctionDefinition>,
+    host_functions: Vec<HostFunctionDefinition>,
 }
 
 impl Module {
@@ -92,7 +126,15 @@ impl Module {
             registry,
             defined_type_ids,
             functions,
+            host_functions: Vec::new(),
         }
+    }
+
+    /// Declares the host functions of the program, in source order.
+    #[must_use]
+    pub fn with_host_functions(mut self, host_functions: Vec<HostFunctionDefinition>) -> Self {
+        self.host_functions = host_functions;
+        self
     }
 
     #[must_use]
@@ -111,6 +153,12 @@ impl Module {
         &self.functions
     }
 
+    /// The host functions in source order. Calls of them are `Callee::Host`.
+    #[must_use]
+    pub fn host_functions(&self) -> &[HostFunctionDefinition] {
+        &self.host_functions
+    }
+
     #[must_use]
     pub fn find_function(&self, name: &str) -> Option<&FunctionDefinition> {
         self.functions
@@ -125,13 +173,14 @@ impl Debug for Module {
             .debug_struct("Module")
             .field("defined_type_ids", &self.defined_type_ids)
             .field("functions", &self.functions)
+            .field("host_functions", &self.host_functions)
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FunctionDefinition, Module, ParameterDefinition};
+    use super::{FunctionDefinition, HostFunctionDefinition, Module, ParameterDefinition};
     use crate::buffer::{AstBuffer, AstBuilder};
     use crate::literal::LiteralValue;
     use crate::node::NodeSpec;
@@ -164,6 +213,35 @@ mod tests {
         assert_eq!(function.parameters(), parameters.as_slice());
         assert_eq!(function.return_type_id(), TypeId::F64);
         assert_eq!(function.body().node_refs().len(), 1);
+    }
+
+    #[test]
+    fn test_host_function_definition() {
+        let parameters: Vec<ParameterDefinition> = vec![ParameterDefinition::new("x", TypeId::F64)];
+        let host_function: HostFunctionDefinition =
+            HostFunctionDefinition::new("distance", parameters.clone(), TypeId::F64);
+        assert_eq!(host_function.name().as_str(), "distance");
+        assert_eq!(host_function.parameters(), parameters.as_slice());
+        assert_eq!(host_function.return_type_id(), TypeId::F64);
+    }
+
+    #[test]
+    fn test_module_with_zero_one_and_many_host_functions() {
+        let host_function: fn(&str) -> HostFunctionDefinition =
+            |name: &str| HostFunctionDefinition::new(name, Vec::new(), TypeId::BOOL);
+        let none: Module = Module::new(TypeRegistry::new(), Vec::new(), Vec::new());
+        assert!(none.host_functions().is_empty());
+        let one: Module =
+            Module::new(TypeRegistry::new(), Vec::new(), Vec::new()).with_host_functions(vec![host_function("a")]);
+        assert_eq!(one.host_functions().len(), 1);
+        let many: Module = Module::new(TypeRegistry::new(), Vec::new(), Vec::new())
+            .with_host_functions(vec![host_function("b"), host_function("a")]);
+        let names: Vec<&str> = many
+            .host_functions()
+            .iter()
+            .map(|function: &HostFunctionDefinition| function.name().as_str())
+            .collect();
+        assert_eq!(names, vec!["b", "a"]);
     }
 
     #[test]

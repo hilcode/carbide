@@ -7,6 +7,7 @@ mod compiler;
 mod emitter;
 mod error;
 mod function_compiler;
+mod host_functions;
 mod stack_bounds;
 #[cfg(test)]
 mod test_support;

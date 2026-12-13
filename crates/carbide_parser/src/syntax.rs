@@ -131,6 +131,7 @@ pub enum Definition {
     Struct(StructDeclaration),
     Enum(EnumDeclaration),
     Function(FunctionDeclaration),
+    HostFunction(HostFunctionDeclaration),
 }
 
 /// A new type that wraps an existing type.
@@ -290,6 +291,43 @@ impl FunctionDeclaration {
     #[must_use]
     pub const fn body(&self) -> &Expression {
         &self.body
+    }
+}
+
+/// A function that the embedding host implements: its signature, without a body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostFunctionDeclaration {
+    name: Spanned<FunctionName>,
+    parameters: Vec<Parameter>,
+    return_type: Spanned<TypeReference>,
+}
+
+impl HostFunctionDeclaration {
+    pub(crate) const fn new(
+        name: Spanned<FunctionName>,
+        parameters: Vec<Parameter>,
+        return_type: Spanned<TypeReference>,
+    ) -> Self {
+        Self {
+            name,
+            parameters,
+            return_type,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(&self) -> &Spanned<FunctionName> {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn parameters(&self) -> &[Parameter] {
+        &self.parameters
+    }
+
+    #[must_use]
+    pub const fn return_type(&self) -> &Spanned<TypeReference> {
+        &self.return_type
     }
 }
 

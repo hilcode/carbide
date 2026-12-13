@@ -20,6 +20,6 @@ pub use span::{SourcePosition, Span, Spanned};
 pub use symbol::{Keyword, Symbol};
 pub use syntax::{
     ConstructorName, Definition, EnumDeclaration, Expression, ExpressionKind, FieldDeclaration, FunctionDeclaration,
-    LetBinding, MatchArm, NewTypeDeclaration, Parameter, Pattern, PatternKind, StructDeclaration, SyntaxTree, TypeName,
-    TypeReference, VariantDeclaration,
+    HostFunctionDeclaration, LetBinding, MatchArm, NewTypeDeclaration, Parameter, Pattern, PatternKind,
+    StructDeclaration, SyntaxTree, TypeName, TypeReference, VariantDeclaration,
 };

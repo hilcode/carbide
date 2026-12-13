@@ -1,4 +1,5 @@
 use crate::emitter::{CallSite, Emitter};
+use crate::host_functions::HostFunctions;
 use carbide_ast::{
     BinaryOperator, Callee, FunctionDefinition, FunctionName, FunctionReference, LiteralValue, MatchPattern, NodeKind,
     NodeRef, Operator, PatternConstructor, UnaryOperator, VariableName,
@@ -47,6 +48,7 @@ impl CompiledFunction {
 pub(crate) struct FunctionCompiler<'a> {
     registry: &'a TypeRegistry,
     function_indexes: &'a HashMap<String, u32>,
+    host_functions: &'a mut HostFunctions,
     constants: &'a mut Vec<Value>,
     emitter: Emitter,
     slots: HashMap<VariableName, u32>,
@@ -59,11 +61,13 @@ impl<'a> FunctionCompiler<'a> {
         function: &'a FunctionDefinition,
         registry: &'a TypeRegistry,
         function_indexes: &'a HashMap<String, u32>,
+        host_functions: &'a mut HostFunctions,
         constants: &'a mut Vec<Value>,
     ) -> CompiledFunction {
         let mut compiler: Self = Self {
             registry,
             function_indexes,
+            host_functions,
             constants,
             emitter: Emitter::new(),
             slots: HashMap::new(),
@@ -231,6 +235,10 @@ impl<'a> FunctionCompiler<'a> {
                 let function_index: u32 = self.function_index(function_name);
                 self.emitter.emit_call(function_index, arguments.len());
             }
+            Callee::Host(function_name) => {
+                let index: u32 = self.host_functions.index_of(function_name);
+                self.emitter.emit(OpCode::CallHost(index), arguments.len(), 1);
+            }
             Callee::Collection(operation) => {
                 let instruction: OpCode = OpCode::CallCollection {
                     operation: *operation,
@@ -265,6 +273,10 @@ impl<'a> FunctionCompiler<'a> {
                 self.emitter
                     .emit_calls(OpCode::MapFunction(function_index), function_index, 1);
             }
+            FunctionReference::Host(function_name) => {
+                let index: u32 = self.host_functions.index_of(function_name);
+                self.emitter.emit(OpCode::MapHost(index), 1, 1);
+            }
             FunctionReference::Operator(operator) => {
                 let list_kind: Arc<TypeKind> = self.kind_of(children[0]);
                 let TypeKind::List(element_type_id) = &*list_kind else {
@@ -287,6 +299,10 @@ impl<'a> FunctionCompiler<'a> {
                 let function_index: u32 = self.function_index(function_name);
                 self.emitter
                     .emit_calls(OpCode::FoldFunction(function_index), function_index, 2);
+            }
+            FunctionReference::Host(function_name) => {
+                let index: u32 = self.host_functions.index_of(function_name);
+                self.emitter.emit(OpCode::FoldHost(index), 2, 1);
             }
             FunctionReference::Operator(operator) => {
                 let instruction: OpCode = OpCode::FoldOperator {

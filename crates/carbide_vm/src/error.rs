@@ -1,3 +1,6 @@
+use crate::host_type::HostType;
+use crate::value_kind::ValueKind;
+use smol_str::SmolStr;
 use thiserror::Error;
 
 /// A way in which a correct program can fail while it runs.
@@ -12,4 +15,18 @@ pub enum VmError {
     NegativeSquareRoot,
     #[error("Integer overflow")]
     IntegerOverflow,
+    #[error("Host function `{0}` is not registered")]
+    UnboundHostFunction(SmolStr),
+    #[error("Host function `{0}` is registered with another signature than the program declares")]
+    HostSignatureMismatch(SmolStr),
+    #[error("Host function `{function}` returned a {found} value that is not a value of type {expected}")]
+    HostResultMismatch {
+        function: SmolStr,
+        expected: HostType,
+        found: ValueKind,
+    },
+    #[error("Host function `{function}` failed: {message}")]
+    HostFailure { function: SmolStr, message: SmolStr },
+    #[error("Host function `{function}` panicked: {message}")]
+    HostPanic { function: SmolStr, message: SmolStr },
 }

@@ -27,7 +27,7 @@ impl<'tree> Declaration<'tree> {
             Definition::NewType(declaration) => Some(Self::NewType(declaration)),
             Definition::Struct(declaration) => Some(Self::Struct(declaration)),
             Definition::Enum(declaration) => Some(Self::Enum(declaration)),
-            Definition::Function(_) => None,
+            Definition::Function(_) | Definition::HostFunction(_) => None,
         }
     }
 

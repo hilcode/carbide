@@ -17,6 +17,7 @@ use crate::syntax::Expression;
 use crate::syntax::ExpressionKind;
 use crate::syntax::FieldDeclaration;
 use crate::syntax::FunctionDeclaration;
+use crate::syntax::HostFunctionDeclaration;
 use crate::syntax::LetBinding;
 use crate::syntax::MatchArm;
 use crate::syntax::NewTypeDeclaration;
@@ -38,13 +39,14 @@ use carbide_types::StructName;
 use carbide_types::VariantName;
 use smol_str::SmolStr;
 
-const DEFINITION: &str = "a `new-type`, `struct`, `enum`, or `function` definition";
+const DEFINITION: &str = "a `new-type`, `struct`, `enum`, `function`, or `function-host` definition";
 const NEW_TYPE_USAGE: &str = "(new-type Name Type)";
 const STRUCT_USAGE: &str = "(struct Name (field Type)...)";
 const FIELD_USAGE: &str = "(field Type)";
 const ENUM_USAGE: &str = "(enum Name variant...)";
 const VARIANT_USAGE: &str = "(Name Type...)";
 const FUNCTION_USAGE: &str = "(function name ((parameter Type)...) ReturnType body)";
+const HOST_FUNCTION_USAGE: &str = "(function-host name ((parameter Type)...) ReturnType)";
 const PARAMETER_USAGE: &str = "(name Type)";
 const APPLIED_TYPE_USAGE: &str = "(Constructor Type...)";
 const EMPTY_USAGE: &str = "(empty Type)";
@@ -233,6 +235,7 @@ impl Definition {
             Some(Keyword::Struct) => Self::Struct(StructDeclaration::parse(form, operands)?),
             Some(Keyword::Enum) => Self::Enum(EnumDeclaration::parse(form, operands)?),
             Some(Keyword::Function) => Self::Function(FunctionDeclaration::parse(form, operands)?),
+            Some(Keyword::FunctionHost) => Self::HostFunction(HostFunctionDeclaration::parse(form, operands)?),
             Some(Keyword::Let | Keyword::If | Keyword::Match | Keyword::Empty) | None => {
                 return Err(head.unexpected(DEFINITION))
             }
@@ -301,6 +304,18 @@ impl FunctionDeclaration {
     }
 }
 
+impl HostFunctionDeclaration {
+    fn parse(form: &Form, operands: &[Form]) -> Result<Self, ParseError> {
+        let [name, parameters, return_type] = operands else {
+            return Err(form.malformed(HOST_FUNCTION_USAGE));
+        };
+        let name: Spanned<FunctionName> = name.uncapitalized_name("a function name")?;
+        let parameters: Vec<Parameter> =
+            Form::parse_each(parameters.list_items(HOST_FUNCTION_USAGE)?, Parameter::parse)?;
+        Ok(Self::new(name, parameters, return_type.type_reference()?))
+    }
+}
+
 impl Parameter {
     fn parse(form: &Form) -> Result<Self, ParseError> {
         let [name, declared_type] = form.list_of(PARAMETER_USAGE)?;
@@ -363,9 +378,8 @@ impl ExpressionKind {
             Some(Keyword::If) => Self::parse_if(form, operands),
             Some(Keyword::Match) => Self::parse_match(form, operands),
             Some(Keyword::Empty) => Self::parse_empty(form, operands),
-            Some(Keyword::NewType | Keyword::Struct | Keyword::Enum | Keyword::Function) | None => {
-                Self::parse_application(head, operands)
-            }
+            Some(Keyword::NewType | Keyword::Struct | Keyword::Enum | Keyword::Function | Keyword::FunctionHost)
+            | None => Self::parse_application(head, operands),
         }
     }
 
@@ -485,6 +499,7 @@ mod tests {
     use super::ENUM_USAGE;
     use super::FIELD_USAGE;
     use super::FUNCTION_USAGE;
+    use super::HOST_FUNCTION_USAGE;
     use super::IF_USAGE;
     use super::LET_USAGE;
     use super::MATCH_USAGE;
@@ -509,6 +524,7 @@ mod tests {
     use crate::syntax::ExpressionKind;
     use crate::syntax::FieldDeclaration;
     use crate::syntax::FunctionDeclaration;
+    use crate::syntax::HostFunctionDeclaration;
     use crate::syntax::LetBinding;
     use crate::syntax::MatchArm;
     use crate::syntax::NewTypeDeclaration;
@@ -1089,6 +1105,58 @@ mod tests {
         assert_malformed("(function f x Int32 a)", FUNCTION_USAGE, 13);
         assert_malformed("(function f (x) Int32 a)", PARAMETER_USAGE, 14);
         assert_malformed("(function f ((x)) Int32 a)", PARAMETER_USAGE, 14);
+        assert_malformed("(function-host)", HOST_FUNCTION_USAGE, 1);
+        assert_malformed("(function-host f ())", HOST_FUNCTION_USAGE, 1);
+        assert_malformed("(function-host f () Int32 a)", HOST_FUNCTION_USAGE, 1);
+        assert_malformed("(function-host f x Int32)", HOST_FUNCTION_USAGE, 18);
+        assert_malformed("(function-host f (x) Int32)", PARAMETER_USAGE, 19);
+    }
+
+    fn parse_host_function(source: &str) -> HostFunctionDeclaration {
+        expect_shape!(parse_one(source), Definition::HostFunction(function) => function)
+    }
+
+    #[test]
+    fn test_host_function_with_zero_one_and_many_parameters() {
+        let none: HostFunctionDeclaration = parse_host_function("(function-host now () Float64)");
+        assert_eq!(none.name().item(), &FunctionName::new("now"));
+        assert_eq!(none.return_type().item(), &named("Float64"));
+        assert!(none.parameters().is_empty());
+        let one: HostFunctionDeclaration = parse_host_function("(function-host abs ((x Float64)) Float64)");
+        assert_eq!(one.parameters().len(), 1);
+        assert_eq!(one.parameters()[0].name().item(), &VariableName::new("x"));
+        let many: HostFunctionDeclaration =
+            parse_host_function("(function-host path ((x Float64) (y Float64) (flag ())) (List Float64))");
+        assert_eq!(many.parameters().len(), 3);
+        assert_eq!(many.parameters()[2].declared_type().item(), &TypeReference::Unit);
+    }
+
+    #[test]
+    fn test_host_function_name_errors() {
+        assert_error(
+            "(function-host A () Int32)",
+            &ParseErrorKind::Capitalized(Symbol::new("A").unwrap()),
+            16,
+        );
+        assert_error(
+            "(function-host if () Int32)",
+            &ParseErrorKind::ReservedWord(Keyword::If),
+            16,
+        );
+    }
+
+    #[test]
+    fn test_host_function_return_type_errors() {
+        assert_expected("(function-host f () 1i32)", "a type name", FormDescription::Literal, 21);
+    }
+
+    #[test]
+    fn test_host_function_keyword_is_reserved() {
+        assert_error(
+            "(function f () Int32 function-host)",
+            &ParseErrorKind::ReservedWord(Keyword::FunctionHost),
+            22,
+        );
     }
 
     #[test]

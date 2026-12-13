@@ -1,15 +1,17 @@
 //! Helpers shared by the tests of the checker.
 
 use crate::builtin::Builtins;
+use crate::call_graph::CallSite;
 use crate::checker::Checker;
 use crate::collection_builtin::CollectionBuiltins;
 use crate::error::{CheckError, CheckErrorKind};
+use crate::expression::BodyChecker;
 use crate::function_table::FunctionTable;
 use crate::type_declarations::TypeDeclarations;
 use crate::type_lookup::TypeLookup;
 use carbide_ast::{
-    BinaryOperator, Callee, FunctionDefinition, FunctionReference, HigherOrder, MatchPattern, Module, NodeKind,
-    NodeRef, Operator, ParameterDefinition, PatternConstructor, UnaryOperator, VariableName,
+    BinaryOperator, Callee, FunctionDefinition, FunctionReference, HigherOrder, HostFunctionDefinition, MatchPattern,
+    Module, NodeKind, NodeRef, Operator, ParameterDefinition, PatternConstructor, UnaryOperator, VariableName,
 };
 use carbide_parser::{
     ConstructorName, ExpressionKind, FunctionDeclaration, NestingLimit, Pattern, PatternKind, Spanned, SyntaxTree,
@@ -26,6 +28,23 @@ pub(crate) fn parse(source: &str) -> SyntaxTree {
 
 pub(crate) fn check_source(source: &str) -> Result<Module, CheckError> {
     Checker::check(&parse(source))
+}
+
+/// The calls that the body of the function `function_name` of `source` makes, which count towards cycles: calls of
+/// host functions do not.
+pub(crate) fn call_sites_of(source: &str, function_name: &str) -> Vec<CallSite> {
+    let tree: SyntaxTree = parse(source);
+    let registry: TypeRegistry = TypeRegistry::new();
+    TypeDeclarations::register(&tree, &registry).unwrap();
+    let lookup: TypeLookup = TypeLookup::new(&registry);
+    let table: FunctionTable = FunctionTable::collect(&tree, lookup).unwrap();
+    let declaration: &FunctionDeclaration = FunctionTable::declarations(&tree)
+        .find(|declaration: &&FunctionDeclaration| declaration.name().item().as_str() == function_name)
+        .unwrap();
+    BodyChecker::check_function(declaration, lookup, &table)
+        .unwrap()
+        .into_parts()
+        .1
 }
 
 /// Checks a program that is expected to be valid, and verifies the types of every node of the result.
@@ -231,6 +250,21 @@ impl Verifier<'_> {
                 assert_eq!(argument_type_ids, parameter_type_ids);
                 assert_eq!(callee.return_type_id(), type_id);
             }
+            NodeKind::Call {
+                callee: Callee::Host(function_name),
+            } => {
+                let callee: &HostFunctionDefinition = self
+                    .module
+                    .host_functions()
+                    .iter()
+                    .find(|function: &&HostFunctionDefinition| function.name() == &function_name)
+                    .unwrap();
+                let argument_type_ids: Vec<TypeId> = self.visit_all(&children, scope);
+                let parameter_type_ids: Vec<TypeId> =
+                    callee.parameters().iter().map(ParameterDefinition::type_id).collect();
+                assert_eq!(argument_type_ids, parameter_type_ids);
+                assert_eq!(callee.return_type_id(), type_id);
+            }
             NodeKind::ConstructStruct { struct_type_id } => {
                 self.visit_construction(PatternConstructor::Struct { struct_type_id }, &children, type_id, scope);
             }
@@ -353,6 +387,21 @@ impl Verifier<'_> {
         match function {
             FunctionReference::Defined(function_name) => {
                 let definition: &FunctionDefinition = self.module.find_function(function_name.as_str()).unwrap();
+                let declared: Vec<TypeId> = definition
+                    .parameters()
+                    .iter()
+                    .map(ParameterDefinition::type_id)
+                    .collect();
+                assert_eq!(declared, parameter_type_ids);
+                definition.return_type_id()
+            }
+            FunctionReference::Host(function_name) => {
+                let definition: &HostFunctionDefinition = self
+                    .module
+                    .host_functions()
+                    .iter()
+                    .find(|function: &&HostFunctionDefinition| function.name() == function_name)
+                    .unwrap();
                 let declared: Vec<TypeId> = definition
                     .parameters()
                     .iter()

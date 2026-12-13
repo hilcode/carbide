@@ -75,6 +75,21 @@ impl NodeSpec {
         }
     }
 
+    #[must_use]
+    pub fn host_call(
+        function_name: impl Into<FunctionName>,
+        return_type_id: TypeId,
+        argument_count: ChildCount,
+    ) -> Self {
+        Self {
+            type_id: return_type_id,
+            kind: NodeKind::Call {
+                callee: Callee::Host(function_name.into()),
+            },
+            child_count: argument_count,
+        }
+    }
+
     /// A `let` of one variable. Its children are the value and the body, and it has the type of the body.
     #[must_use]
     pub fn local_let(variable_name: impl Into<VariableName>, body_type_id: TypeId) -> Self {

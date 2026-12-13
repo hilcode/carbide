@@ -16,6 +16,9 @@ pub enum OpCode {
     SetLocal(u32),
     /// Calls a function of the program, whose arguments are on top of the stack, and pushes its result.
     CallFunction(u32),
+    /// Pops the arguments of a host function of the program and pushes its result. The number of arguments is that of
+    /// the `HostFunctionEntry` with this index.
+    CallHost(u32),
     /// Pops the operand of a unary operator and pushes its result. `operand` is the type of the operand.
     CallUnary {
         operator: UnaryOperator,
@@ -53,6 +56,10 @@ pub enum OpCode {
     /// Pops a collection and an initial value, and pushes the result of calling a function of the program with the
     /// accumulated value and each element, or each key and value of a map, in order.
     FoldFunction(u32),
+    /// Like `MapFunction`, with a host function, given by its index among the host functions of the program.
+    MapHost(u32),
+    /// Like `FoldFunction`, with a host function.
+    FoldHost(u32),
     /// Like `MapFunction`, with an operator such as `sqrt`. `operand` is the type of the elements.
     MapOperator {
         operator: UnaryOperator,

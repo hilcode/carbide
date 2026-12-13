@@ -1,5 +1,6 @@
 use crate::error::CompileError;
 use crate::function_compiler::{CompiledFunction, FunctionCompiler};
+use crate::host_functions::HostFunctions;
 use crate::stack_bounds::{FunctionDemand, StackBounds};
 use carbide_ast::{FunctionDefinition, Module};
 use carbide_vm::{FunctionEntry, OpCode, Program, Value};
@@ -23,14 +24,22 @@ impl Compiler {
         }
         let function_indexes: HashMap<String, u32> = Self::index_functions(module);
         let mut constants: Vec<Value> = Vec::new();
+        let mut host_functions: HostFunctions = HostFunctions::new(module);
         let compiled: Vec<CompiledFunction> = module
             .functions()
             .iter()
             .map(|function: &FunctionDefinition| {
-                FunctionCompiler::compile(function, module.registry(), &function_indexes, &mut constants)
+                FunctionCompiler::compile(
+                    function,
+                    module.registry(),
+                    &function_indexes,
+                    &mut host_functions,
+                    &mut constants,
+                )
             })
             .collect();
-        Ok(Self::assemble(compiled, constants, function_indexes[entry_name]))
+        let program: Program = Self::assemble(compiled, constants, function_indexes[entry_name]);
+        Ok(program.with_host_functions(host_functions.into_entries()))
     }
 
     /// Numbers the functions in source order. Every function has at least one node, so there are at most `u32::MAX`
@@ -1117,6 +1126,291 @@ mod tests {
             let program: Program = compile("(function main () Word64 (size (list 1i64 2i64)))");
             // Two constants, `MakeList`, `CallCollection`, and `Return`.
             assert_eq!(program.instructions().len(), 5);
+        }
+    }
+
+    mod host_functions {
+        use crate::test_support::{compile, run_with_hosts};
+        use carbide_vm::{
+            CarbideVm, HostError, HostFunctionEntry, HostRegistry, HostSignature, HostType, OpCode, Program, Value,
+            VmError,
+        };
+        use smol_str::SmolStr;
+
+        /// The numbers among `arguments`; anything else is a failure of the host function.
+        fn numbers(arguments: &[Value]) -> Result<Vec<f64>, HostError> {
+            arguments
+                .iter()
+                .map(|argument: &Value| match argument {
+                    Value::Float(value) => Ok(*value),
+                    Value::Int(value) => Ok(*value as f64),
+                    _ => Err(HostError::new("expected numbers")),
+                })
+                .collect()
+        }
+
+        #[test]
+        fn test_numbers() {
+            assert_eq!(numbers(&[]), Ok(Vec::new()));
+            assert_eq!(numbers(&[Value::Float(1.5), Value::Int(2)]), Ok(vec![1.5, 2.0]));
+            assert_eq!(numbers(&[Value::Bool(true)]), Err(HostError::new("expected numbers")));
+        }
+
+        fn signature(parameter_types: &[HostType], return_type: HostType) -> HostSignature {
+            HostSignature::new(parameter_types.to_vec(), return_type)
+        }
+
+        fn registry() -> HostRegistry<f64> {
+            let mut registry: HostRegistry<f64> = HostRegistry::new();
+            registry
+                .register(
+                    "gravity",
+                    signature(&[], HostType::Float64),
+                    |context: &f64, _: &[Value]| Ok(Value::Float(*context)),
+                )
+                .unwrap();
+            registry
+                .register(
+                    "halve",
+                    signature(&[HostType::Float64], HostType::Float64),
+                    |_: &f64, arguments: &[Value]| Ok(Value::Float(numbers(arguments).unwrap()[0] / 2.0)),
+                )
+                .unwrap();
+            registry
+                .register(
+                    "blend",
+                    signature(
+                        &[HostType::Float64, HostType::Float64, HostType::Int64],
+                        HostType::Float64,
+                    ),
+                    |_: &f64, arguments: &[Value]| {
+                        let values: Vec<f64> = numbers(arguments).unwrap();
+                        let share: f64 = values[2] / 100.0;
+                        Ok(Value::Float(values[0] * share + values[1] * (1.0 - share)))
+                    },
+                )
+                .unwrap();
+            registry
+                .register("fail", signature(&[], HostType::Float64), |_: &f64, _: &[Value]| {
+                    Err(HostError::new("unavailable"))
+                })
+                .unwrap();
+            registry
+        }
+
+        const DECLARATIONS: &str = "(function-host gravity () Float64) (function-host halve ((x Float64)) Float64) \
+             (function-host blend ((a Float64) (b Float64) (percent Int64)) Float64) \
+             (function-host fail () Float64)";
+
+        fn run(body: &str, context: f64) -> Result<Value, VmError> {
+            run_with_hosts(
+                &format!("{DECLARATIONS} (function main () Float64 {body})"),
+                &registry(),
+                &context,
+            )
+        }
+
+        #[test]
+        fn test_calls_with_zero_one_and_many_arguments() {
+            assert_eq!(run("(gravity)", 9.5), Ok(Value::Float(9.5)));
+            assert_eq!(run("(halve 5.0f64)", 0.0), Ok(Value::Float(2.5)));
+            assert_eq!(run("(blend 10.0f64 20.0f64 25i64)", 0.0), Ok(Value::Float(17.5)));
+        }
+
+        #[test]
+        fn test_calls_nest_and_mix_with_other_expressions() {
+            assert_eq!(run("(+ (halve (halve 8.0f64)) (gravity))", 1.0), Ok(Value::Float(3.0)));
+            assert_eq!(
+                run(
+                    "(let ((x (halve 4.0f64))) (if (< x 3.0f64) (blend x (gravity) 50i64) 0.0f64))",
+                    4.0
+                ),
+                Ok(Value::Float(3.0))
+            );
+        }
+
+        #[test]
+        fn test_host_function_called_from_a_function_and_a_loop() {
+            let source: String = format!(
+                "{DECLARATIONS} (function shrink ((x Float64)) Float64 (halve x)) \
+                 (function main () Float64 (fold + 0.0f64 (map shrink (list 2.0f64 4.0f64))))"
+            );
+            assert_eq!(run_with_hosts(&source, &registry(), &0.0), Ok(Value::Float(3.0)));
+        }
+
+        #[test]
+        fn test_failure_of_a_host_function_is_a_runtime_error() {
+            assert_eq!(
+                run("(+ 1.0f64 (fail))", 0.0),
+                Err(VmError::HostFailure {
+                    function: SmolStr::new("fail"),
+                    message: SmolStr::new("unavailable"),
+                })
+            );
+        }
+
+        #[test]
+        fn test_a_host_function_gets_one_entry_however_often_it_is_called() {
+            let program: Program = compile(&format!(
+                "{DECLARATIONS} (function main () Float64 (+ (halve 1.0f64) (+ (gravity) (halve 2.0f64))))"
+            ));
+            assert_eq!(
+                program.host_functions(),
+                &[
+                    HostFunctionEntry::new(
+                        SmolStr::new("halve"),
+                        signature(&[HostType::Float64], HostType::Float64)
+                    ),
+                    HostFunctionEntry::new(SmolStr::new("gravity"), signature(&[], HostType::Float64))
+                ]
+            );
+            let calls: usize = program
+                .instructions()
+                .iter()
+                .filter(|instruction: &&OpCode| matches!(instruction, OpCode::CallHost(_)))
+                .count();
+            assert_eq!(calls, 3);
+        }
+
+        #[test]
+        fn test_declared_but_uncalled_host_functions_are_not_needed() {
+            let program: Program = compile(&format!("{DECLARATIONS} (function main () Int32 1i32)"));
+            assert!(program.host_functions().is_empty());
+            assert_eq!(CarbideVm::new().execute(&program), Ok(Value::Int(1)));
+        }
+
+        #[test]
+        fn test_running_without_the_host_function_fails_before_the_program_starts() {
+            let program: Program = compile(&format!("{DECLARATIONS} (function main () Float64 (gravity))"));
+            assert_eq!(
+                CarbideVm::new().execute(&program),
+                Err(VmError::UnboundHostFunction(SmolStr::new("gravity")))
+            );
+        }
+
+        #[test]
+        fn test_the_stack_bounds_cover_the_arguments_of_a_host_call() {
+            let program: Program = compile(&format!(
+                "{DECLARATIONS} (function main () Float64 (blend 1.0f64 (blend 2.0f64 3.0f64 4i64) 5i64))"
+            ));
+            // The outer call holds one argument below the three of the inner call.
+            assert_eq!(program.max_stack_size(), 4);
+        }
+
+        #[test]
+        fn test_host_functions_in_map_and_fold() {
+            let source: String = format!(
+                "{DECLARATIONS} (function-host weigh ((total Float64) (key Int64) (value Float64)) Float64) \
+                 (function main () Float64 \
+                   (+ (fold blend-pair 0.0f64 (map halve (list 2.0f64 4.0f64))) \
+                      (fold weigh 0.0f64 (insert (empty (Map Int64 Float64)) 3i64 5.0f64))))
+                 (function-host blend-pair ((a Float64) (b Float64)) Float64)"
+            );
+            let mut registry: HostRegistry<f64> = registry();
+            registry
+                .register(
+                    "blend-pair",
+                    signature(&[HostType::Float64, HostType::Float64], HostType::Float64),
+                    |_: &f64, arguments: &[Value]| Ok(Value::Float(numbers(arguments).unwrap().iter().sum())),
+                )
+                .unwrap();
+            registry
+                .register(
+                    "weigh",
+                    signature(
+                        &[HostType::Float64, HostType::Int64, HostType::Float64],
+                        HostType::Float64,
+                    ),
+                    |_: &f64, arguments: &[Value]| {
+                        let values: Vec<f64> = numbers(arguments).unwrap();
+                        Ok(Value::Float(values[0] + values[1] * values[2]))
+                    },
+                )
+                .unwrap();
+            assert_eq!(run_with_hosts(&source, &registry, &0.0), Ok(Value::Float(3.0 + 15.0)));
+            let program: Program = compile(&source);
+            let names: Vec<&str> = program
+                .host_functions()
+                .iter()
+                .map(|entry: &HostFunctionEntry| entry.name().as_str())
+                .collect();
+            assert_eq!(names, vec!["halve", "blend-pair", "weigh"]);
+            let counts: Vec<usize> = program
+                .host_functions()
+                .iter()
+                .map(HostFunctionEntry::parameter_count)
+                .collect();
+            assert_eq!(counts, vec![1, 2, 3]);
+        }
+
+        #[test]
+        fn test_the_signature_of_an_entry_has_the_types_of_the_declared_types() {
+            let program: Program = compile(
+                "(new-type Meters Float64) (new-type Distance Meters) \
+                 (function-host probe ((a Meters) (b Distance) (c Bool) (d Char) (e String) (f Int128) (g Word128) \
+                   (h ())) Meters) \
+                 (function relay ((a Meters) (b Distance) (c Bool) (d Char) (e String) (f Int128) (g Word128) \
+                   (h ())) Meters (probe a b c d e f g h)) \
+                 (function main () Int32 1i32)",
+            );
+            let expected: Vec<HostType> = vec![
+                HostType::Float64,
+                HostType::Float64,
+                HostType::Bool,
+                HostType::Char,
+                HostType::String,
+                HostType::Int128,
+                HostType::Word128,
+                HostType::Unit,
+            ];
+            let entry: &HostFunctionEntry = &program.host_functions()[0];
+            assert_eq!(entry.signature().parameter_types(), expected.as_slice());
+            assert_eq!(entry.signature().return_type(), HostType::Float64);
+        }
+
+        #[test]
+        fn test_the_signature_of_an_entry_keeps_the_width_of_numbers() {
+            let program: Program = compile(
+                "(function-host widths ((a Int8) (b Int16) (c Int32) (d Int64) (e Word8) (f Word16) (g Word32) \
+                   (h Word64) (i Float64)) Float32) \
+                 (function relay ((a Int8) (b Int16) (c Int32) (d Int64) (e Word8) (f Word16) (g Word32) \
+                   (h Word64) (i Float64)) Float32 (widths a b c d e f g h i)) \
+                 (function main () Int32 1i32)",
+            );
+            let expected: Vec<HostType> = vec![
+                HostType::Int8,
+                HostType::Int16,
+                HostType::Int32,
+                HostType::Int64,
+                HostType::Word8,
+                HostType::Word16,
+                HostType::Word32,
+                HostType::Word64,
+                HostType::Float64,
+            ];
+            let signature: &HostSignature = program.host_functions()[0].signature();
+            assert_eq!(signature.parameter_types(), expected.as_slice());
+            assert_eq!(signature.return_type(), HostType::Float32);
+        }
+
+        #[test]
+        fn test_a_registry_with_another_signature_is_refused() {
+            let source: String = format!("{DECLARATIONS} (function main () Float64 (halve 1.0f64))");
+            let program: Program = compile(&source);
+            let halve = |_: &f64, _: &[Value]| Ok(Value::Float(0.5));
+            let mut refusing: HostRegistry<f64> = HostRegistry::new();
+            refusing
+                .register("halve", signature(&[HostType::Int64], HostType::Float64), halve)
+                .unwrap();
+            assert_eq!(
+                refusing.bind(&program).err(),
+                Some(VmError::HostSignatureMismatch(SmolStr::new("halve")))
+            );
+            let mut accepting: HostRegistry<f64> = HostRegistry::new();
+            accepting
+                .register("halve", signature(&[HostType::Float64], HostType::Float64), halve)
+                .unwrap();
+            assert_eq!(run_with_hosts(&source, &accepting, &0.0), Ok(Value::Float(0.5)));
         }
     }
 }

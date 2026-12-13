@@ -21,7 +21,7 @@ pub use depth::Depth;
 pub use error::AstError;
 pub use kind::NodeKind;
 pub use literal::LiteralValue;
-pub use module::{FunctionDefinition, Module, ParameterDefinition};
+pub use module::{FunctionDefinition, HostFunctionDefinition, Module, ParameterDefinition};
 pub use name::{FunctionName, VariableName};
 pub use node::NodeSpec;
 pub use node_position::{NodePosition, SubtreeSize};
