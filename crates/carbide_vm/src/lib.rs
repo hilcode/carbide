@@ -5,12 +5,14 @@
 mod arithmetic;
 mod error;
 mod opcode;
+mod printer;
 mod program;
 mod value;
 mod vm;
 
 pub use error::VmError;
 pub use opcode::OpCode;
+pub use printer::{PrintError, ValuePrinter};
 pub use program::{FunctionEntry, Program};
 pub use value::Value;
 pub use vm::CarbideVm;

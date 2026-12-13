@@ -118,6 +118,25 @@ impl NumberLiteral {
     }
 }
 
+/// The literals for the floats that have no digits: `Float64_INFINITY`, `Float64_NAN`, and their `Float32`
+/// equivalents, each with an optional leading sign. The sign of `Float64_NAN` has no effect.
+pub(crate) struct NonFiniteFloat;
+
+impl NonFiniteFloat {
+    /// The value that `word` stands for, or `None` if it is not one of these literals.
+    pub(crate) fn parse(word: &str) -> Option<LiteralValue> {
+        let (sign, name): (&str, &str) = NumberParts::split_sign(word);
+        let infinity: f64 = if sign == "-" { f64::NEG_INFINITY } else { f64::INFINITY };
+        match name {
+            "Float32_INFINITY" => Some(LiteralValue::F32(infinity as f32)),
+            "Float64_INFINITY" => Some(LiteralValue::F64(infinity)),
+            "Float32_NAN" => Some(LiteralValue::F32(f32::NAN)),
+            "Float64_NAN" => Some(LiteralValue::F64(f64::NAN)),
+            _ => None,
+        }
+    }
+}
+
 /// The escape sequences allowed in character and string literals.
 pub(crate) struct EscapeSequence;
 
@@ -156,6 +175,7 @@ impl EscapeSequence {
 #[cfg(test)]
 mod tests {
     use super::EscapeSequence;
+    use super::NonFiniteFloat;
     use super::NumberLiteral;
     use crate::error::ParseErrorKind;
     use carbide_ast::LiteralValue;
@@ -263,6 +283,39 @@ mod tests {
         for word in ["128i8", "256u8", "-1u32", "0xFFi8", "-0x81i8", "1e39f32", "1e309f64"] {
             let expected: ParseErrorKind = ParseErrorKind::NumberOutOfRange(SmolStr::new(word));
             assert_eq!(NumberLiteral::parse(word), Err(expected));
+        }
+    }
+
+    #[test]
+    fn test_non_finite_floats() {
+        let cases: [(&str, LiteralValue); 6] = [
+            ("Float64_INFINITY", LiteralValue::F64(f64::INFINITY)),
+            ("+Float64_INFINITY", LiteralValue::F64(f64::INFINITY)),
+            ("-Float64_INFINITY", LiteralValue::F64(f64::NEG_INFINITY)),
+            ("Float32_INFINITY", LiteralValue::F32(f32::INFINITY)),
+            ("-Float32_INFINITY", LiteralValue::F32(f32::NEG_INFINITY)),
+            ("+Float32_INFINITY", LiteralValue::F32(f32::INFINITY)),
+        ];
+        for (word, expected) in cases {
+            assert_eq!(NonFiniteFloat::parse(word), Some(expected), "{word}");
+        }
+        for word in ["Float64_NAN", "-Float64_NAN", "+Float64_NAN"] {
+            assert!(matches!(NonFiniteFloat::parse(word), Some(LiteralValue::F64(number)) if number.is_nan()));
+        }
+        for word in ["Float32_NAN", "-Float32_NAN"] {
+            assert!(matches!(NonFiniteFloat::parse(word), Some(LiteralValue::F32(number)) if number.is_nan()));
+        }
+        for word in [
+            "",
+            "-",
+            "Float64",
+            "Float64_INF",
+            "float64_infinity",
+            "--Float64_NAN",
+            "Float16_NAN",
+            "Float64_NAN1",
+        ] {
+            assert_eq!(NonFiniteFloat::parse(word), None, "{word}");
         }
     }
 

@@ -7,3 +7,13 @@ license.workspace = true
 [[bin]]
 name = "carbide"
 path = "src/main.rs"
+
+[dependencies]
+carbide_types = { path = "../carbide_types" }
+carbide_ast = { path = "../carbide_ast" }
+carbide_parser = { path = "../carbide_parser" }
+carbide_checker = { path = "../carbide_checker" }
+carbide_compiler = { path = "../carbide_compiler" }
+carbide_vm = { path = "../carbide_vm" }
+thiserror.workspace = true
+unicode-width = "0.2.3"

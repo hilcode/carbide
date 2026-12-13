@@ -1,6 +1,7 @@
 use crate::error::ParseError;
 use crate::error::ParseErrorKind;
 use crate::literal::EscapeSequence;
+use crate::literal::NonFiniteFloat;
 use crate::literal::NumberLiteral;
 use crate::span::SourcePosition;
 use crate::span::Span;
@@ -211,6 +212,9 @@ impl<'source> Lexer<'source> {
     }
 
     fn classify_word(word: &str) -> Result<Token, ParseErrorKind> {
+        if let Some(literal) = NonFiniteFloat::parse(word) {
+            return Ok(Token::Literal(literal));
+        }
         match word {
             "true" => Ok(Token::Literal(LiteralValue::Bool(true))),
             "false" => Ok(Token::Literal(LiteralValue::Bool(false))),
@@ -403,6 +407,18 @@ mod tests {
     #[test]
     fn test_dot_in_a_number_is_not_field_access() {
         assert_eq!(tokens("-1.5f64"), vec![Token::Literal(LiteralValue::F64(-1.5))]);
+    }
+
+    #[test]
+    fn test_non_finite_float_literals() {
+        assert_eq!(
+            tokens("Float64_INFINITY -Float32_INFINITY +Float64_INFINITY"),
+            vec![
+                Token::Literal(LiteralValue::F64(f64::INFINITY)),
+                Token::Literal(LiteralValue::F32(f32::NEG_INFINITY)),
+                Token::Literal(LiteralValue::F64(f64::INFINITY)),
+            ]
+        );
     }
 
     #[test]
