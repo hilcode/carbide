@@ -1,19 +1,22 @@
 use crate::builtin::Builtins;
 use crate::call_graph::CallSite;
-use crate::constructor::ResolvedConstructor;
+use crate::collection_builtin::CollectionBuiltins;
+use crate::constructor::{option_variant_index, ResolvedConstructor, SOME};
 use crate::error::{CheckError, CheckErrorKind};
 use crate::exhaustiveness::Exhaustiveness;
 use crate::function_table::{FunctionSignature, FunctionTable};
 use crate::pattern::{CheckedPattern, PatternChecker};
 use crate::type_lookup::TypeLookup;
 use carbide_ast::{
-    AstBuffer, AstBuilder, AstError, Builtin, ChildCount, FunctionDefinition, FunctionName, MatchPattern, NodeSpec,
-    ParameterDefinition, PatternConstructor, VariableName,
+    AstBuffer, AstBuilder, AstError, BinaryOperator, Builtin, ChildCount, CollectionOperation, FunctionDefinition,
+    FunctionName, FunctionReference, HigherOrder, MatchPattern, NodeSpec, Operator, ParameterDefinition,
+    PatternConstructor, UnaryOperator, VariableName,
 };
 use carbide_parser::{
     ConstructorName, Expression, ExpressionKind, FunctionDeclaration, LetBinding, MatchArm, Span, Spanned,
+    TypeReference,
 };
-use carbide_types::{FieldDef, FieldName, TypeId, TypeKind};
+use carbide_types::{FieldDef, FieldName, TypeId, TypeKind, VariantIndex};
 use smol_str::format_smolstr;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -112,6 +115,8 @@ impl<'context> BodyChecker<'context> {
             ExpressionKind::Variable(name) => self.check_variable(name, span),
             ExpressionKind::FieldAccess { instance, field } => self.check_field_access(instance, field),
             ExpressionKind::Call { function, arguments } => self.check_call(function, arguments, span),
+            ExpressionKind::Empty { collection_type } => self.check_empty(collection_type),
+            ExpressionKind::EmptyOption { element_type } => self.check_empty_option(element_type),
             ExpressionKind::Construct { constructor, arguments } => self.check_construct(constructor, arguments, span),
             ExpressionKind::Let { bindings, body } => self.check_let(bindings, body),
             ExpressionKind::If {
@@ -165,7 +170,11 @@ impl<'context> BodyChecker<'context> {
         if let Some(signature) = functions.signature(function.item()) {
             self.check_function_call(function, signature, arguments, span)
         } else if let Some(builtin) = Builtin::from_name(function.item()) {
-            self.check_builtin_call(builtin, arguments, span)
+            match builtin {
+                Builtin::Operator(operator) => self.check_operator_call(operator, arguments, span),
+                Builtin::Collection(operation) => self.check_collection_call(operation, arguments, span),
+                Builtin::HigherOrder(higher_order) => self.check_higher_order_call(higher_order, arguments, span),
+            }
         } else {
             let kind: CheckErrorKind = CheckErrorKind::UnknownFunction(function.item().clone());
             Err(CheckError::new(kind, function.span()))
@@ -203,27 +212,61 @@ impl<'context> BodyChecker<'context> {
         Ok(signature.return_type_id())
     }
 
-    fn check_builtin_call(
+    fn check_operator_call(
         &mut self,
-        builtin: Builtin,
+        operator: Operator,
         arguments: &[Expression],
         span: Span,
     ) -> Result<TypeId, CheckError> {
-        let mut argument_type_ids: Vec<TypeId> = Vec::new();
-        for argument in arguments {
-            argument_type_ids.push(self.check_expression(argument)?);
-        }
+        let argument_type_ids: Vec<TypeId> = self.check_operands(arguments)?;
         let result_type_id: TypeId =
-            Builtins::result_type(builtin, &argument_type_ids).map_err(|requirement: &'static str| {
-                let kind: CheckErrorKind = CheckErrorKind::InvalidOperands {
-                    builtin,
-                    requirement,
-                    found: self.describe_types(&argument_type_ids),
-                };
-                CheckError::new(kind, span)
+            Builtins::result_type(operator, &argument_type_ids).map_err(|requirement: &'static str| {
+                self.invalid_operands(operator.into(), requirement, &argument_type_ids, span)
             })?;
-        self.push(NodeSpec::builtin_call(builtin, result_type_id));
+        self.push(NodeSpec::operator_call(operator, result_type_id));
         Ok(result_type_id)
+    }
+
+    fn check_collection_call(
+        &mut self,
+        operation: CollectionOperation,
+        arguments: &[Expression],
+        span: Span,
+    ) -> Result<TypeId, CheckError> {
+        let argument_type_ids: Vec<TypeId> = self.check_operands(arguments)?;
+        let result_type_id: TypeId = CollectionBuiltins::result_type(self.lookup, operation, &argument_type_ids)
+            .map_err(|requirement: &'static str| {
+                self.invalid_operands(operation.into(), requirement, &argument_type_ids, span)
+            })?;
+        self.push(NodeSpec::collection_call(
+            operation,
+            result_type_id,
+            ChildCount::of_len(arguments.len()),
+        ));
+        Ok(result_type_id)
+    }
+
+    /// Checks the arguments of a call, and returns their types.
+    fn check_operands(&mut self, arguments: &[Expression]) -> Result<Vec<TypeId>, CheckError> {
+        arguments
+            .iter()
+            .map(|argument: &Expression| self.check_expression(argument))
+            .collect()
+    }
+
+    fn invalid_operands(
+        &self,
+        builtin: Builtin,
+        requirement: &'static str,
+        argument_type_ids: &[TypeId],
+        span: Span,
+    ) -> CheckError {
+        let kind: CheckErrorKind = CheckErrorKind::InvalidOperands {
+            builtin,
+            requirement,
+            found: self.describe_types(argument_type_ids),
+        };
+        CheckError::new(kind, span)
     }
 
     /// The types written in a list such as "`Int32` and `Bool`", or "no operands" for none.
@@ -238,12 +281,196 @@ impl<'context> BodyChecker<'context> {
         names.join(", ")
     }
 
+    /// `(empty Type)`
+    fn check_empty(&mut self, collection_type: &Spanned<TypeReference>) -> Result<TypeId, CheckError> {
+        let type_id: TypeId = self.lookup.resolve(collection_type)?;
+        let kind: Arc<TypeKind> = self.lookup.kind_of(type_id);
+        let spec: NodeSpec = match &*kind {
+            TypeKind::List(_) => NodeSpec::empty_list(type_id),
+            TypeKind::Map(..) => NodeSpec::empty_map(type_id),
+            TypeKind::Set(_) => NodeSpec::empty_set(type_id),
+            _ => {
+                let kind: CheckErrorKind = CheckErrorKind::NotACollectionType(self.lookup.name_of(type_id));
+                return Err(CheckError::new(kind, collection_type.span()));
+            }
+        };
+        self.push(spec);
+        Ok(type_id)
+    }
+
+    /// `(Option::None Type)`
+    fn check_empty_option(&mut self, element_type: &Spanned<TypeReference>) -> Result<TypeId, CheckError> {
+        let element_type_id: TypeId = self.lookup.resolve(element_type)?;
+        let option_type_id: TypeId = self.lookup.option_of(element_type_id);
+        self.push(NodeSpec::construct_enum(
+            option_type_id,
+            VariantIndex::NONE,
+            ChildCount::NONE,
+        ));
+        Ok(option_type_id)
+    }
+
+    /// `(Option::Some value)`, which has the `Option` type of its value's type.
+    fn check_some(&mut self, arguments: &[Expression], span: Span) -> Result<TypeId, CheckError> {
+        CheckError::require_argument_count(SOME, 1, arguments.len(), span)?;
+        let value_type_id: TypeId = self.check_expression(&arguments[0])?;
+        let option_type_id: TypeId = self.lookup.option_of(value_type_id);
+        self.push(NodeSpec::construct_enum(
+            option_type_id,
+            VariantIndex::SOME,
+            ChildCount::ONE,
+        ));
+        Ok(option_type_id)
+    }
+
+    /// `(map function list)` and `(fold function initial collection)`. The function is named, not computed, so it
+    /// is part of the node and the call graph knows about it.
+    fn check_higher_order_call(
+        &mut self,
+        higher_order: HigherOrder,
+        arguments: &[Expression],
+        span: Span,
+    ) -> Result<TypeId, CheckError> {
+        let is_fold: bool = higher_order == HigherOrder::Fold;
+        CheckError::require_argument_count(higher_order.name(), if is_fold { 3 } else { 2 }, arguments.len(), span)?;
+        let ExpressionKind::Variable(variable_name) = arguments[0].item() else {
+            return Err(CheckError::new(
+                CheckErrorKind::FunctionNameExpected { higher_order },
+                arguments[0].span(),
+            ));
+        };
+        let function: Spanned<FunctionName> =
+            Spanned::new(FunctionName::new(variable_name.as_str()), arguments[0].span());
+        let operand_type_ids: Vec<TypeId> = self.check_operands(&arguments[1..])?;
+        let (accumulator_type_id, collection_type_id): (Option<TypeId>, TypeId) = if is_fold {
+            (Some(operand_type_ids[0]), operand_type_ids[1])
+        } else {
+            (None, operand_type_ids[0])
+        };
+        let parameter_type_ids: Vec<TypeId> = CollectionBuiltins::function_parameter_types(
+            self.lookup,
+            higher_order,
+            accumulator_type_id,
+            collection_type_id,
+        )
+        .ok_or_else(|| {
+            let requirement: &str = if is_fold {
+                "a function, an initial value, and a `List`, `Set`, or `Map`"
+            } else {
+                "a function and a `List`"
+            };
+            let span: Span = arguments[arguments.len() - 1].span();
+            self.invalid_operands(higher_order.into(), requirement, &[collection_type_id], span)
+        })?;
+        let type_id: TypeId = match accumulator_type_id {
+            Some(accumulator) => {
+                let (function_reference, return_type_id): (FunctionReference<BinaryOperator>, TypeId) = self
+                    .resolve_function_argument(&function, &parameter_type_ids, |operator: Operator| match operator {
+                        Operator::Binary(binary) => Some(binary),
+                        Operator::Unary(_) => None,
+                    })?;
+                if return_type_id != accumulator {
+                    let reason: String = format!(
+                        "it returns `{}`, but the accumulated value has type `{}`",
+                        self.lookup.name_of(return_type_id),
+                        self.lookup.name_of(accumulator)
+                    );
+                    return Err(Self::invalid_function(&function, reason));
+                }
+                self.push(NodeSpec::fold(function_reference, accumulator));
+                accumulator
+            }
+            None => {
+                let (function_reference, return_type_id): (FunctionReference<UnaryOperator>, TypeId) = self
+                    .resolve_function_argument(&function, &parameter_type_ids, |operator: Operator| match operator {
+                        Operator::Unary(unary) => Some(unary),
+                        Operator::Binary(_) => None,
+                    })?;
+                let list_type_id: TypeId = self.lookup.list_of(return_type_id);
+                self.push(NodeSpec::map(function_reference, list_type_id));
+                list_type_id
+            }
+        };
+        Ok(type_id)
+    }
+
+    /// Finds the function that `map` or `fold` is given, and checks that it takes `parameter_type_ids`. Returns the
+    /// function and the type of its result. `narrow` picks out the operators that the caller can use, which are the
+    /// ones with the right number of operands.
+    fn resolve_function_argument<O>(
+        &mut self,
+        function: &Spanned<FunctionName>,
+        parameter_type_ids: &[TypeId],
+        narrow: fn(Operator) -> Option<O>,
+    ) -> Result<(FunctionReference<O>, TypeId), CheckError> {
+        let functions: &'context FunctionTable = self.functions;
+        if let Some(signature) = functions.signature(function.item()) {
+            let declared: Vec<TypeId> = signature
+                .parameters()
+                .iter()
+                .map(ParameterDefinition::type_id)
+                .collect();
+            if declared != parameter_type_ids {
+                let reason: String = format!(
+                    "it takes {} but is given {}",
+                    self.describe_types(&declared),
+                    self.describe_types(parameter_type_ids)
+                );
+                return Err(Self::invalid_function(function, reason));
+            }
+            self.call_sites.push(CallSite::new(
+                self.caller.clone(),
+                function.item().clone(),
+                function.span(),
+            ));
+            return Ok((
+                FunctionReference::Defined(function.item().clone()),
+                signature.return_type_id(),
+            ));
+        }
+        let operator: Operator = match Builtin::from_name(function.item()) {
+            Some(Builtin::Operator(operator)) => operator,
+            Some(Builtin::Collection(_) | Builtin::HigherOrder(_)) => {
+                let reason: String =
+                    "only functions of the program and operators such as `+` can be used here".to_owned();
+                return Err(Self::invalid_function(function, reason));
+            }
+            None => {
+                let kind: CheckErrorKind = CheckErrorKind::UnknownFunction(function.item().clone());
+                return Err(CheckError::new(kind, function.span()));
+            }
+        };
+        let invalid_operands = |requirement: &str| -> CheckError {
+            let reason: String = format!(
+                "it needs {requirement}, but is given {}",
+                self.describe_types(parameter_type_ids)
+            );
+            Self::invalid_function(function, reason)
+        };
+        let Some(narrowed) = narrow(operator) else {
+            return Err(invalid_operands(Builtins::requirement(operator)));
+        };
+        let result_type_id: TypeId = Builtins::result_type(operator, parameter_type_ids).map_err(invalid_operands)?;
+        Ok((FunctionReference::Operator(narrowed), result_type_id))
+    }
+
+    fn invalid_function(function: &Spanned<FunctionName>, reason: String) -> CheckError {
+        let kind: CheckErrorKind = CheckErrorKind::InvalidFunctionArgument {
+            function: function.item().clone(),
+            reason,
+        };
+        CheckError::new(kind, function.span())
+    }
+
     fn check_construct(
         &mut self,
         constructor: &Spanned<ConstructorName>,
         arguments: &[Expression],
         span: Span,
     ) -> Result<TypeId, CheckError> {
+        if option_variant_index(constructor.item()) == Some(VariantIndex::SOME) {
+            return self.check_some(arguments, span);
+        }
         let resolved: ResolvedConstructor = ResolvedConstructor::resolve(self.lookup, constructor.item())
             .map_err(|kind: CheckErrorKind| CheckError::new(kind, constructor.span()))?;
         CheckError::require_argument_count(
@@ -363,7 +590,10 @@ impl<'context> BodyChecker<'context> {
 mod tests {
     use crate::error::CheckErrorKind;
     use crate::test_support::{body_error, module_with_body, variant_index};
-    use carbide_ast::{AstBuffer, Builtin, Depth, LiteralValue, MatchPattern, Module, NodeKind, NodeRef};
+    use carbide_ast::{
+        AstBuffer, BinaryOperator, Builtin, Depth, LiteralValue, MatchPattern, Module, NodeKind, NodeRef, Operator,
+        UnaryOperator,
+    };
     use carbide_types::TypeId;
     use smol_str::SmolStr;
 
@@ -512,7 +742,7 @@ mod tests {
 
     #[test]
     fn test_construction_with_zero_one_and_many_arguments() {
-        let empty: Module = module_with_body("(let ((empty Empty)) 1.0f64)");
+        let empty: Module = module_with_body("(let ((nothing Empty)) 1.0f64)");
         assert_eq!(empty.functions().len(), 1);
         let one: Module = module_with_body("(let ((distance (Distance (Meters 1.0f64)))) 1.0f64)");
         assert_eq!(one.functions().len(), 1);
@@ -609,44 +839,49 @@ mod tests {
     }
 
     #[test]
-    fn test_builtin_calls() {
+    fn test_operator_calls() {
         let module: Module = module_with_body("(+ 1.0f64 (* 2.0f64 (sqrt 4.0f64)))");
         assert_eq!(body_of(&module).node_refs().len(), 6);
-        module_with_body("(if (and (< 1i32 2i32) (not (= 'a' 'b'))) 1.0f64 (- 2.0f64 (/ 4.0f64 (% 5.0f64 3.0f64))))");
+        module_with_body("(if (and (< 1i32 2i32) (not (== 'a' 'b'))) 1.0f64 (- 2.0f64 (/ 4.0f64 (% 5.0f64 3.0f64))))");
         module_with_body("(if (or (>= count 1i32) (xor flag (!= \"a\" \"b\"))) (sqrt 1.0f64) (sqrt 1.0f64))");
     }
 
     #[test]
-    fn test_builtin_call_errors() {
-        let invalid: fn(Builtin, &'static str, &str) -> CheckErrorKind =
-            |builtin: Builtin, requirement: &'static str, found: &str| CheckErrorKind::InvalidOperands {
-                builtin,
+    fn test_operator_call_errors() {
+        fn invalid(operator: impl Into<Operator>, requirement: &'static str, found: &str) -> CheckErrorKind {
+            CheckErrorKind::InvalidOperands {
+                builtin: Builtin::Operator(operator.into()),
                 requirement,
                 found: found.to_string(),
-            };
+            }
+        }
         assert_eq!(
             body_error("(+ 1.0f64 1i32)"),
             invalid(
-                Builtin::Add,
+                BinaryOperator::Add,
                 "two operands of the same numeric type",
                 "`Float64`, `Int32`"
             )
         );
         assert_eq!(
             body_error("(+)"),
-            invalid(Builtin::Add, "two operands of the same numeric type", "no operands")
+            invalid(
+                BinaryOperator::Add,
+                "two operands of the same numeric type",
+                "no operands"
+            )
         );
         assert_eq!(
             body_error("(+ point point)"),
             invalid(
-                Builtin::Add,
+                BinaryOperator::Add,
                 "two operands of the same numeric type",
                 "`Point`, `Point`"
             )
         );
         assert_eq!(
             body_error("(if (not 1i32) 1.0f64 2.0f64)"),
-            invalid(Builtin::Not, "one `Bool` operand", "`Int32`")
+            invalid(UnaryOperator::Not, "one `Bool` operand", "`Int32`")
         );
         assert_eq!(
             body_error("(+ 1.0f64 missing)"),
@@ -727,5 +962,542 @@ mod tests {
             body_error("(match count (anything 1i32))"),
             mismatch("Float64", "Int32")
         );
+    }
+
+    mod collections {
+        use crate::error::CheckErrorKind;
+        use crate::test_support::{
+            check_source, collection_error, collection_source, error_kind, module, module_with_collection_body,
+        };
+        use carbide_ast::{
+            AstBuffer, BinaryOperator, Builtin, Callee, CollectionOperation, FunctionReference, HigherOrder, Module,
+            NodeKind, UnaryOperator,
+        };
+        use carbide_types::{TypeId, TypeKind, VariantIndex};
+        use smol_str::SmolStr;
+
+        fn root_kind(module: &Module) -> NodeKind {
+            module.find_function("main").unwrap().body().root().kind().clone()
+        }
+
+        fn root_type_name(module: &Module) -> SmolStr {
+            let type_id: TypeId = module.find_function("main").unwrap().body().root().type_id();
+            module.registry().type_name(type_id).unwrap()
+        }
+
+        fn mismatch(expected: &str, found: &str) -> CheckErrorKind {
+            CheckErrorKind::TypeMismatch {
+                expected: SmolStr::new(expected),
+                found: SmolStr::new(found),
+            }
+        }
+
+        fn invalid_function(function: &str, reason: &str) -> CheckErrorKind {
+            CheckErrorKind::InvalidFunctionArgument {
+                function: function.into(),
+                reason: reason.to_owned(),
+            }
+        }
+
+        #[test]
+        fn test_empty_collections_of_each_kind() {
+            for (type_name, kind) in [
+                ("(List Float64)", NodeKind::EmptyList),
+                ("(Map String (List Int32))", NodeKind::EmptyMap),
+                ("(Set Char)", NodeKind::EmptySet),
+            ] {
+                let module: Module = module_with_collection_body(type_name, &format!("(empty {type_name})"));
+                assert_eq!(root_kind(&module), kind);
+                assert_eq!(root_type_name(&module), type_name);
+                assert_eq!(module.find_function("main").unwrap().body().node_refs().len(), 1);
+            }
+        }
+
+        #[test]
+        fn test_empty_needs_a_collection_type() {
+            for type_name in ["Float64", "(Option Float64)", "Point"] {
+                assert_eq!(
+                    collection_error("Float64", &format!("(empty {type_name})")),
+                    CheckErrorKind::NotACollectionType(SmolStr::new(type_name))
+                );
+            }
+            assert_eq!(
+                collection_error("(List Float64)", "(empty (List Missing))"),
+                CheckErrorKind::UnknownType(SmolStr::new("Missing"))
+            );
+        }
+
+        #[test]
+        fn test_type_arguments() {
+            let type_argument_count =
+                |type_constructor: &str, expected: usize, found: usize| CheckErrorKind::TypeArgumentCount {
+                    type_constructor: SmolStr::new(type_constructor),
+                    expected,
+                    found,
+                };
+            assert_eq!(
+                error_kind("(struct Bag (items List))"),
+                type_argument_count("List", 1, 0)
+            );
+            assert_eq!(
+                error_kind("(struct Bag (items (List Int32 Int32)))"),
+                type_argument_count("List", 1, 2)
+            );
+            assert_eq!(
+                error_kind("(struct Bag (items (Map Int32)))"),
+                type_argument_count("Map", 2, 1)
+            );
+            assert_eq!(
+                error_kind("(struct Bag (items (Vector Int32)))"),
+                CheckErrorKind::UnknownType(SmolStr::new("Vector"))
+            );
+            assert_eq!(
+                error_kind("(function main ((items Option)) () ())"),
+                type_argument_count("Option", 1, 0)
+            );
+        }
+
+        #[test]
+        fn test_collections_in_type_definitions_and_signatures() {
+            let checked: Module = module(
+                "(struct Inventory (items (Map String (List Int32))) (tags (Set String)) (best (Option Int32))) \
+                 (enum Event (Added (List Int32)) (Removed)) (new-type Names (List String)) \
+                 (function main () (Option Inventory) (Option::None Inventory))",
+            );
+            assert_eq!(checked.defined_type_ids().len(), 3);
+            assert_eq!(
+                checked
+                    .registry()
+                    .type_name(checked.find_function("main").unwrap().return_type_id()),
+                Some(SmolStr::new("(Option Inventory)"))
+            );
+        }
+
+        #[test]
+        fn test_built_in_type_names_cannot_be_defined() {
+            for name in ["List", "Map", "Set", "Option"] {
+                for definition in [
+                    format!("(struct {name})"),
+                    format!("(enum {name} (A))"),
+                    format!("(new-type {name} Int32)"),
+                ] {
+                    assert_eq!(
+                        error_kind(&definition),
+                        CheckErrorKind::ReservedTypeName(SmolStr::new(name))
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn test_list_literals_with_one_and_many_elements() {
+            let single: Module = module_with_collection_body("(List Float64)", "(list 1.0f64)");
+            assert_eq!(
+                root_kind(&single),
+                NodeKind::Call {
+                    callee: Callee::Collection(CollectionOperation::List)
+                }
+            );
+            assert_eq!(root_type_name(&single), "(List Float64)");
+            let many: Module =
+                module_with_collection_body("(List (List Float64))", "(list floats floats (list 1.0f64))");
+            assert_eq!(root_type_name(&many), "(List (List Float64))");
+        }
+
+        #[test]
+        fn test_list_literal_errors() {
+            assert_eq!(
+                collection_error("(List Float64)", "(list)"),
+                CheckErrorKind::InvalidOperands {
+                    builtin: Builtin::Collection(CollectionOperation::List),
+                    requirement: "one or more elements of the same type",
+                    found: "no operands".to_owned()
+                }
+            );
+            assert!(matches!(
+                collection_error("(List Float64)", "(list 1.0f64 true)"),
+                CheckErrorKind::InvalidOperands {
+                    builtin: Builtin::Collection(CollectionOperation::List),
+                    ..
+                }
+            ));
+            assert_eq!(
+                collection_error("(List Int32)", "(list 1.0f64)"),
+                mismatch("(List Int32)", "(List Float64)")
+            );
+        }
+
+        #[test]
+        fn test_operations_have_the_types_of_the_design() {
+            for (return_type, body) in [
+                ("Word64", "(size floats)"),
+                ("Word64", "(size names)"),
+                ("Word64", "(size letters)"),
+                ("(Option Float64)", "(get floats 0u64)"),
+                ("(Option Float64)", "(get names \"a\")"),
+                ("(Option Float64)", "(first floats)"),
+                ("(Option Float64)", "(last floats)"),
+                ("(List Float64)", "(append floats 1.0f64)"),
+                ("(List Float64)", "(prepend floats 1.0f64)"),
+                ("(List Float64)", "(concat floats floats)"),
+                ("(Map String Float64)", "(insert names \"a\" 1.0f64)"),
+                ("(Set Char)", "(insert letters 'a')"),
+                ("(Map String Float64)", "(remove names \"a\")"),
+                ("(Set Char)", "(remove letters 'a')"),
+                ("Bool", "(contains names \"a\")"),
+                ("Bool", "(contains letters 'a')"),
+            ] {
+                let module: Module = module_with_collection_body(return_type, body);
+                assert_eq!(root_type_name(&module), return_type, "{body}");
+            }
+        }
+
+        #[test]
+        fn test_operation_errors_name_the_function_and_the_operands() {
+            assert_eq!(
+                collection_error("Word64", "(size 1.0f64)"),
+                CheckErrorKind::InvalidOperands {
+                    builtin: Builtin::Collection(CollectionOperation::Size),
+                    requirement: "one `List`, `Map`, or `Set`",
+                    found: "`Float64`".to_owned()
+                }
+            );
+            assert!(matches!(
+                collection_error("(Option Float64)", "(get floats 0i32)"),
+                CheckErrorKind::InvalidOperands {
+                    builtin: Builtin::Collection(CollectionOperation::Get),
+                    ..
+                }
+            ));
+            assert_eq!(
+                collection_error("Float64", "(size floats)"),
+                mismatch("Float64", "Word64")
+            );
+        }
+
+        #[test]
+        fn test_some_and_none() {
+            let some: Module = module_with_collection_body("(Option Float64)", "(Option::Some 1.0f64)");
+            assert!(matches!(
+                root_kind(&some),
+                NodeKind::ConstructEnum {
+                    variant_index: VariantIndex::SOME,
+                    ..
+                }
+            ));
+            assert_eq!(root_type_name(&some), "(Option Float64)");
+            let none: Module = module_with_collection_body("(Option (List Int32))", "(Option::None (List Int32))");
+            assert!(matches!(
+                root_kind(&none),
+                NodeKind::ConstructEnum {
+                    variant_index: VariantIndex::NONE,
+                    ..
+                }
+            ));
+            assert_eq!(none.find_function("main").unwrap().body().node_refs().len(), 1);
+            let nested: Module =
+                module_with_collection_body("(Option (Option Float64))", "(Option::Some (Option::Some 1.0f64))");
+            assert_eq!(root_type_name(&nested), "(Option (Option Float64))");
+        }
+
+        #[test]
+        fn test_some_and_none_errors() {
+            assert_eq!(
+                collection_error("(Option Float64)", "(Some 1.0f64)"),
+                CheckErrorKind::UnknownConstructor(SmolStr::new("Some"))
+            );
+            assert_eq!(
+                collection_error("(Option Float64)", "(Option::Other)"),
+                CheckErrorKind::UnknownConstructor(SmolStr::new("Option::Other"))
+            );
+            assert_eq!(
+                collection_error("(Option Float64)", "(Option::Some)"),
+                CheckErrorKind::ArgumentCount {
+                    callee: SmolStr::new("Option::Some"),
+                    expected: 1,
+                    found: 0
+                }
+            );
+            assert_eq!(
+                collection_error("(Option Float64)", "(Option::Some 1.0f64 2.0f64)"),
+                CheckErrorKind::ArgumentCount {
+                    callee: SmolStr::new("Option::Some"),
+                    expected: 1,
+                    found: 2
+                }
+            );
+            assert_eq!(
+                collection_error("(Option Float64)", "(Option::Some 1i32)"),
+                mismatch("(Option Float64)", "(Option Int32)")
+            );
+            assert_eq!(
+                collection_error("(Option Float64)", "(Option::None Int32)"),
+                mismatch("(Option Float64)", "(Option Int32)")
+            );
+            assert_eq!(
+                collection_error("(Option Float64)", "Option::Some"),
+                CheckErrorKind::ArgumentCount {
+                    callee: SmolStr::new("Option::Some"),
+                    expected: 1,
+                    found: 0
+                }
+            );
+        }
+
+        #[test]
+        fn test_match_on_options() {
+            let module: Module = module_with_collection_body(
+                "Float64",
+                "(match maybe ((Option::Some value) value) (Option::None 0.0f64))",
+            );
+            let body: &AstBuffer = module.find_function("main").unwrap().body();
+            // The scrutinee and one body for each of the two arms.
+            assert_eq!(body.root().children().count(), 3);
+            module_with_collection_body(
+                "Float64",
+                "(match maybe (Option::None 0.0f64) ((Option::Some value) value))",
+            );
+            module_with_collection_body("Float64", "(match maybe (other 0.0f64))");
+        }
+
+        #[test]
+        fn test_match_on_options_must_be_exhaustive() {
+            assert_eq!(
+                collection_error("Float64", "(match maybe ((Option::Some value) value))"),
+                CheckErrorKind::NonExhaustiveMatch {
+                    witness: "Option::None".to_owned()
+                }
+            );
+            assert_eq!(
+                collection_error("Float64", "(match maybe (Option::None 0.0f64))"),
+                CheckErrorKind::NonExhaustiveMatch {
+                    witness: "(Option::Some _)".to_owned()
+                }
+            );
+        }
+
+        #[test]
+        fn test_option_patterns_need_an_option() {
+            assert_eq!(
+                collection_error("Float64", "(match floats (Option::None 0.0f64) (other 1.0f64))"),
+                CheckErrorKind::NotAnOption(SmolStr::new("(List Float64)"))
+            );
+        }
+
+        #[test]
+        fn test_map_with_a_function_and_an_operator() {
+            let with_function: Module = module_with_collection_body("(List Float64)", "(map square floats)");
+            assert_eq!(
+                root_kind(&with_function),
+                NodeKind::Map {
+                    function: FunctionReference::Defined("square".into())
+                }
+            );
+            assert_eq!(root_type_name(&with_function), "(List Float64)");
+            let changing_the_type: Module = module_with_collection_body("(List Float64)", "(map length points)");
+            assert_eq!(root_type_name(&changing_the_type), "(List Float64)");
+            let with_operator: Module = module_with_collection_body("(List Float64)", "(map sqrt floats)");
+            assert_eq!(
+                root_kind(&with_operator),
+                NodeKind::Map {
+                    function: FunctionReference::Operator(UnaryOperator::SquareRoot)
+                }
+            );
+        }
+
+        #[test]
+        fn test_map_errors() {
+            assert_eq!(
+                collection_error("(List Float64)", "(map square)"),
+                CheckErrorKind::ArgumentCount {
+                    callee: SmolStr::new("map"),
+                    expected: 2,
+                    found: 1
+                }
+            );
+            assert_eq!(
+                collection_error("(List Float64)", "(map (square 1.0f64) floats)"),
+                CheckErrorKind::FunctionNameExpected {
+                    higher_order: HigherOrder::Map
+                }
+            );
+            assert_eq!(
+                collection_error("(List Float64)", "(map missing floats)"),
+                CheckErrorKind::UnknownFunction("missing".into())
+            );
+            assert_eq!(
+                collection_error("(List Float64)", "(map length floats)"),
+                invalid_function("length", "it takes `Point` but is given `Float64`")
+            );
+            assert_eq!(
+                collection_error("(List Float64)", "(map add-entry floats)"),
+                invalid_function(
+                    "add-entry",
+                    "it takes `Float64`, `String`, `Float64` but is given `Float64`"
+                )
+            );
+            assert_eq!(
+                collection_error("(List Float64)", "(map not floats)"),
+                invalid_function("not", "it needs one `Bool` operand, but is given `Float64`")
+            );
+            assert_eq!(
+                collection_error("(List Float64)", "(map size floats)"),
+                invalid_function(
+                    "size",
+                    "only functions of the program and operators such as `+` can be used here"
+                )
+            );
+            assert!(matches!(
+                collection_error("(List Float64)", "(map square letters)"),
+                CheckErrorKind::InvalidOperands {
+                    builtin: Builtin::HigherOrder(HigherOrder::Map),
+                    ..
+                }
+            ));
+            assert_eq!(
+                collection_error("(List Float64)", "(map square (list 1i32))"),
+                invalid_function("square", "it takes `Float64` but is given `Int32`")
+            );
+        }
+
+        #[test]
+        fn test_operators_must_have_as_many_operands_as_the_function_is_given() {
+            assert_eq!(
+                collection_error("(List Float64)", "(map + floats)"),
+                invalid_function(
+                    "+",
+                    "it needs two operands of the same numeric type, but is given `Float64`"
+                )
+            );
+            assert_eq!(
+                collection_error("Float64", "(fold sqrt 0.0f64 floats)"),
+                invalid_function(
+                    "sqrt",
+                    "it needs one `Float32` or `Float64` operand, but is given `Float64`, `Float64`"
+                )
+            );
+        }
+
+        #[test]
+        fn test_fold_over_every_kind_of_collection() {
+            let list: Module = module_with_collection_body("Float64", "(fold + 0.0f64 floats)");
+            assert_eq!(
+                root_kind(&list),
+                NodeKind::Fold {
+                    function: FunctionReference::Operator(BinaryOperator::Add)
+                }
+            );
+            let nested: Module = module_with_collection_body("Float64", "(fold + 0.0f64 (map square floats))");
+            assert_eq!(root_type_name(&nested), "Float64");
+            module_with_collection_body("Word64", "(fold + 0u64 (list 1u64 2u64))");
+            module_with_collection_body("Float64", "(fold add-entry 0.0f64 names)");
+            let counting_characters: String = collection_source("Word64", "(fold count-letter 0u64 letters)").replace(
+                "(function main",
+                "(function count-letter ((total Word64) (letter Char)) Word64 (+ total 1u64)) (function main",
+            );
+            module(&counting_characters);
+        }
+
+        #[test]
+        fn test_errors_in_the_operands_of_map_and_fold_are_reported() {
+            let unknown: CheckErrorKind = CheckErrorKind::UnknownVariable("missing".into());
+            assert_eq!(collection_error("(List Float64)", "(map square missing)"), unknown);
+            assert_eq!(collection_error("Float64", "(fold + 0.0f64 missing)"), unknown);
+            assert_eq!(collection_error("Float64", "(fold + missing floats)"), unknown);
+        }
+
+        #[test]
+        fn test_fold_errors() {
+            assert_eq!(
+                collection_error("Float64", "(fold + 0.0f64)"),
+                CheckErrorKind::ArgumentCount {
+                    callee: SmolStr::new("fold"),
+                    expected: 3,
+                    found: 2
+                }
+            );
+            assert_eq!(
+                collection_error("Float64", "(fold 1i32 0.0f64 floats)"),
+                CheckErrorKind::FunctionNameExpected {
+                    higher_order: HigherOrder::Fold
+                }
+            );
+            assert_eq!(
+                collection_error("Float64", "(fold + 0.0f64 maybe)"),
+                CheckErrorKind::InvalidOperands {
+                    builtin: Builtin::HigherOrder(HigherOrder::Fold),
+                    requirement: "a function, an initial value, and a `List`, `Set`, or `Map`",
+                    found: "`(Option Float64)`".to_owned()
+                }
+            );
+            assert_eq!(
+                collection_error("Float64", "(fold + 0i32 floats)"),
+                invalid_function(
+                    "+",
+                    "it needs two operands of the same numeric type, but is given `Int32`, `Float64`"
+                )
+            );
+            assert_eq!(
+                collection_error("Float64", "(fold < 0.0f64 floats)"),
+                invalid_function("<", "it returns `Bool`, but the accumulated value has type `Float64`")
+            );
+            assert_eq!(
+                collection_error("Float64", "(fold add-entry 0.0f64 floats)"),
+                invalid_function(
+                    "add-entry",
+                    "it takes `Float64`, `String`, `Float64` but is given `Float64`, `Float64`"
+                )
+            );
+            assert_eq!(
+                collection_error("Float64", "(fold square 0.0f64 names)"),
+                invalid_function(
+                    "square",
+                    "it takes `Float64` but is given `Float64`, `String`, `Float64`"
+                )
+            );
+        }
+
+        #[test]
+        fn test_calls_through_map_and_fold_count_for_cycles() {
+            let cycle = |text: &str| CheckErrorKind::CallCycle { cycle: text.to_owned() };
+            assert_eq!(
+                error_kind(
+                    "(function again ((item Int32)) Int32 \
+                       (match (first (map again (list item))) ((Option::Some value) value) (Option::None 0i32)))"
+                ),
+                cycle("`again` -> `again`")
+            );
+            assert_eq!(
+                error_kind(
+                    "(function total ((accumulator Int32) (item Int32)) Int32 \
+                       (fold total accumulator (list item))) \
+                     (function main () Int32 (total 0i32 1i32))"
+                ),
+                cycle("`total` -> `total`")
+            );
+            assert_eq!(
+                error_kind(
+                    "(function ping ((x Int32)) Int32 (fold pong x (list x))) \
+                     (function pong ((a Int32) (b Int32)) Int32 (ping a))"
+                ),
+                cycle("`ping` -> `pong` -> `ping`")
+            );
+            // Operators do not call functions of the program.
+            check_source("(function main ((items (List Int32))) Int32 (fold + 0i32 items))").unwrap();
+        }
+
+        #[test]
+        fn test_collection_type_details_are_registered_once() {
+            let module: Module = module_with_collection_body("(List Float64)", "(append floats 1.0f64)");
+            let list_type_id: TypeId = module.find_function("main").unwrap().return_type_id();
+            assert_eq!(
+                module.registry().get_kind(list_type_id).as_deref(),
+                Some(&TypeKind::List(TypeId::F64))
+            );
+            assert_eq!(
+                module.find_function("main").unwrap().parameters()[0].type_id(),
+                list_type_id
+            );
+        }
     }
 }

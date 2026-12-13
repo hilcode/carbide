@@ -26,7 +26,9 @@ impl Compiler {
         let compiled: Vec<CompiledFunction> = module
             .functions()
             .iter()
-            .map(|function: &FunctionDefinition| FunctionCompiler::compile(function, &function_indexes, &mut constants))
+            .map(|function: &FunctionDefinition| {
+                FunctionCompiler::compile(function, module.registry(), &function_indexes, &mut constants)
+            })
             .collect();
         Ok(Self::assemble(compiled, constants, function_indexes[entry_name]))
     }
@@ -84,7 +86,8 @@ mod tests {
     use crate::error::CompileError;
     use crate::test_support::{check, compile, compile_entry, run, run_main};
     use carbide_ast::{
-        AstBuffer, AstBuilder, Builtin, ChildCount, FunctionDefinition, MatchPattern, Module, NodeKind, NodeSpec,
+        AstBuffer, AstBuilder, BinaryOperator, ChildCount, FunctionDefinition, FunctionReference, LiteralValue,
+        MatchPattern, Module, NodeKind, NodeSpec, Operator, UnaryOperator,
     };
     use carbide_types::{StructDef, TypeId, TypeRegistry, VariantIndex};
     use carbide_vm::{OpCode, Program, Value, VmError};
@@ -260,13 +263,13 @@ mod tests {
             ("(>= 2.5f64 2.5f64)", true),
             ("(>= 2.0f64 2.5f64)", false),
             ("(< 'a' 'b')", true),
-            ("(= 'a' 'b')", false),
-            ("(= \"a\" \"a\")", true),
+            ("(== 'a' 'b')", false),
+            ("(== \"a\" \"a\")", true),
             ("(!= \"a\" \"b\")", true),
-            ("(= () ())", true),
-            ("(= 1i64 1i64)", true),
+            ("(== () ())", true),
+            ("(== 1i64 1i64)", true),
             ("(!= 1i64 1i64)", false),
-            ("(= (sqrt 0.0f64) 0.0f64)", true),
+            ("(== (sqrt 0.0f64) 0.0f64)", true),
         ];
         for (body, expected) in cases {
             assert_eq!(run_main("Bool", body), Value::Bool(expected), "{body}");
@@ -530,19 +533,19 @@ mod tests {
 
     #[test]
     fn test_match_with_nested_enum_patterns() {
-        let source: &str = "(enum Option (Some Int32) (None)) (enum Pair (Both Option Option) (Neither)) \
+        let source: &str = "(enum Maybe (Just Int32) (Nothing)) (enum Pair (Both Maybe Maybe) (Neither)) \
                             (function describe ((pair Pair)) Int32 \
                               (match pair \
-                                ((Pair::Both (Option::Some left) (Option::Some right)) (+ left right)) \
-                                ((Pair::Both (Option::Some left) Option::None) left) \
-                                ((Pair::Both Option::None (Option::Some right)) (- 0i32 right)) \
-                                ((Pair::Both Option::None Option::None) 0i32) \
+                                ((Pair::Both (Maybe::Just left) (Maybe::Just right)) (+ left right)) \
+                                ((Pair::Both (Maybe::Just left) Maybe::Nothing) left) \
+                                ((Pair::Both Maybe::Nothing (Maybe::Just right)) (- 0i32 right)) \
+                                ((Pair::Both Maybe::Nothing Maybe::Nothing) 0i32) \
                                 (Pair::Neither 99i32))) \
                             (function main () Int32 \
-                              (+ (describe (Pair::Both (Option::Some 1i32) (Option::Some 2i32))) \
-                              (+ (describe (Pair::Both (Option::Some 10i32) Option::None)) \
-                              (+ (describe (Pair::Both Option::None (Option::Some 100i32))) \
-                              (+ (describe (Pair::Both Option::None Option::None)) \
+                              (+ (describe (Pair::Both (Maybe::Just 1i32) (Maybe::Just 2i32))) \
+                              (+ (describe (Pair::Both (Maybe::Just 10i32) Maybe::Nothing)) \
+                              (+ (describe (Pair::Both Maybe::Nothing (Maybe::Just 100i32))) \
+                              (+ (describe (Pair::Both Maybe::Nothing Maybe::Nothing)) \
                                  (describe Pair::Neither))))))";
         assert_eq!(run(source), Ok(int(3 + 10 - 100 + 99)));
     }
@@ -646,14 +649,14 @@ mod tests {
         let source: &str = "(enum Shape (Circle Float64) (Rectangle Float64 Float64) (Dot)) \
                             (struct Point (x Float64) (y Float64)) \
                             (function norm ((point Point)) Float64 (sqrt (+ (* point.x point.x) (* point.y point.y)))) \
-                            (function size ((shape Shape)) Float64 \
+                            (function area ((shape Shape)) Float64 \
                               (match shape \
                                 ((Shape::Circle radius) (norm (Point radius radius))) \
                                 ((Shape::Rectangle width height) (let ((diagonal (norm (Point width height)))) \
                                     (+ diagonal (+ width height)))) \
                                 (Shape::Dot 0.0f64))) \
                             (function main () Float64 \
-                              (+ (size (Shape::Rectangle 3.0f64 4.0f64)) (+ (size Shape::Dot) (size (Shape::Circle 0.0f64)))))";
+                              (+ (area (Shape::Rectangle 3.0f64 4.0f64)) (+ (area Shape::Dot) (area (Shape::Circle 0.0f64)))))";
         assert_eq!(run(source), Ok(float(12.0)));
     }
 
@@ -695,11 +698,22 @@ mod tests {
         let point: TypeId = registry.register_struct(StructDef::new("Point", Vec::new())).unwrap();
         let operand = || NodeSpec::construct_struct(point, ChildCount::NONE);
         let mut builder: AstBuilder = AstBuilder::new();
-        builder
-            .push(operand())
-            .push(operand())
-            .push(NodeSpec::builtin_call(Builtin::Add, TypeId::I32));
+        builder.push(operand()).push(operand()).push(NodeSpec::operator_call(
+            Operator::Binary(BinaryOperator::Add),
+            TypeId::I32,
+        ));
         let _ = Compiler::compile(&hand_built_module(registry, builder, TypeId::I32), "main");
+    }
+
+    #[test]
+    #[should_panic(expected = "the checker only maps over lists")]
+    fn test_map_of_something_that_is_not_a_list_panics() {
+        let mut builder: AstBuilder = AstBuilder::new();
+        let function: FunctionReference<UnaryOperator> = FunctionReference::Operator(UnaryOperator::SquareRoot);
+        builder
+            .push(NodeSpec::literal(LiteralValue::I32(1)))
+            .push(NodeSpec::map(function, TypeId::I32));
+        let _ = Compiler::compile(&hand_built_module(TypeRegistry::new(), builder, TypeId::I32), "main");
     }
 
     // --- Size of the output ---
@@ -751,6 +765,358 @@ mod tests {
                 instruction_count <= 4 * size + function_count,
                 "{instruction_count} instructions for size {size}"
             );
+        }
+    }
+
+    mod collections {
+        use crate::test_support::{compile, run, run_main};
+        use carbide_vm::{OpCode, OrderedValue, Program, Value, VmError};
+
+        fn int(value: i64) -> Value {
+            Value::Int(value)
+        }
+
+        fn float(value: f64) -> Value {
+            Value::Float(value)
+        }
+
+        fn list(values: Vec<Value>) -> Value {
+            Value::List(values.into_iter().collect())
+        }
+
+        fn ints(values: &[i64]) -> Value {
+            list(values.iter().copied().map(int).collect())
+        }
+
+        fn set(values: &[i64]) -> Value {
+            Value::Set(
+                values
+                    .iter()
+                    .map(|&value: &i64| OrderedValue::new(int(value)))
+                    .collect(),
+            )
+        }
+
+        fn map(entries: &[(i64, i64)]) -> Value {
+            Value::Map(
+                entries
+                    .iter()
+                    .map(|&(key, value): &(i64, i64)| (OrderedValue::new(int(key)), int(value)))
+                    .collect(),
+            )
+        }
+
+        const INTS: &str = "(List Int64)";
+
+        fn run_ints(return_type: &str, body: &str) -> Value {
+            run_main(return_type, body)
+        }
+
+        #[test]
+        fn test_empty_collections_and_list_literals() {
+            assert_eq!(run_ints(INTS, "(empty (List Int64))"), ints(&[]));
+            assert_eq!(run_ints("(Map Int64 Int64)", "(empty (Map Int64 Int64))"), map(&[]));
+            assert_eq!(run_ints("(Set Int64)", "(empty (Set Int64))"), set(&[]));
+            assert_eq!(run_ints(INTS, "(list 7i64)"), ints(&[7]));
+            assert_eq!(run_ints(INTS, "(list 1i64 2i64 3i64)"), ints(&[1, 2, 3]));
+            assert_eq!(
+                run_ints("(List (List Int64))", "(list (empty (List Int64)) (list 1i64))"),
+                list(vec![ints(&[]), ints(&[1])])
+            );
+        }
+
+        #[test]
+        fn test_size_get_first_and_last_of_empty_single_and_many_lists() {
+            for (elements, size) in [
+                ("(empty (List Int64))", 0),
+                ("(list 4i64)", 1),
+                ("(list 4i64 5i64 6i64)", 3),
+            ] {
+                assert_eq!(run_ints("Word64", &format!("(size {elements})")), Value::UInt(size));
+            }
+            assert_eq!(
+                run_ints("(Option Int64)", "(first (empty (List Int64)))"),
+                Value::none()
+            );
+            assert_eq!(run_ints("(Option Int64)", "(last (list 4i64))"), Value::some(int(4)));
+            assert_eq!(
+                run_ints("(Option Int64)", "(first (list 4i64 5i64))"),
+                Value::some(int(4))
+            );
+            assert_eq!(
+                run_ints("(Option Int64)", "(last (list 4i64 5i64))"),
+                Value::some(int(5))
+            );
+            assert_eq!(
+                run_ints("(Option Int64)", "(get (list 4i64 5i64) 1u64)"),
+                Value::some(int(5))
+            );
+            assert_eq!(run_ints("(Option Int64)", "(get (list 4i64 5i64) 2u64)"), Value::none());
+        }
+
+        #[test]
+        fn test_append_prepend_and_concat() {
+            assert_eq!(run_ints(INTS, "(append (empty (List Int64)) 1i64)"), ints(&[1]));
+            assert_eq!(run_ints(INTS, "(append (list 1i64 2i64) 3i64)"), ints(&[1, 2, 3]));
+            assert_eq!(run_ints(INTS, "(prepend (list 1i64 2i64) 0i64)"), ints(&[0, 1, 2]));
+            assert_eq!(
+                run_ints(INTS, "(concat (list 1i64) (list 2i64 3i64))"),
+                ints(&[1, 2, 3])
+            );
+            assert_eq!(
+                run_ints(INTS, "(concat (empty (List Int64)) (empty (List Int64)))"),
+                ints(&[])
+            );
+        }
+
+        #[test]
+        fn test_collections_are_persistent() {
+            let source: &str = "(function main () (List Int64) \
+                (let ((original (list 1i64 2i64))) \
+                  (let ((extended (append original 3i64))) \
+                    (concat original extended))))";
+            assert_eq!(run(source).unwrap(), ints(&[1, 2, 1, 2, 3]));
+        }
+
+        #[test]
+        fn test_maps_with_zero_one_and_many_entries() {
+            let build: &str = "(insert (insert (empty (Map Int64 Int64)) 2i64 20i64) 1i64 10i64)";
+            assert_eq!(run_ints("(Map Int64 Int64)", build), map(&[(1, 10), (2, 20)]));
+            assert_eq!(
+                run_ints("(Map Int64 Int64)", "(insert (empty (Map Int64 Int64)) 1i64 10i64)"),
+                map(&[(1, 10)])
+            );
+            assert_eq!(
+                run_ints("(Map Int64 Int64)", &format!("(insert {build} 1i64 99i64)")),
+                map(&[(1, 99), (2, 20)])
+            );
+            assert_eq!(
+                run_ints("(Option Int64)", &format!("(get {build} 2i64)")),
+                Value::some(int(20))
+            );
+            assert_eq!(
+                run_ints("(Option Int64)", &format!("(get {build} 3i64)")),
+                Value::none()
+            );
+            assert_eq!(run_ints("Bool", &format!("(contains {build} 1i64)")), Value::Bool(true));
+            assert_eq!(
+                run_ints("Bool", &format!("(contains {build} 3i64)")),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                run_ints("(Map Int64 Int64)", &format!("(remove {build} 1i64)")),
+                map(&[(2, 20)])
+            );
+            assert_eq!(
+                run_ints("(Map Int64 Int64)", &format!("(remove {build} 5i64)")),
+                map(&[(1, 10), (2, 20)])
+            );
+            assert_eq!(run_ints("Word64", &format!("(size {build})")), Value::UInt(2));
+            assert_eq!(run_ints("Word64", "(size (empty (Map Int64 Int64)))"), Value::UInt(0));
+        }
+
+        #[test]
+        fn test_sets_with_zero_one_and_many_elements() {
+            let build: &str = "(insert (insert (insert (empty (Set Int64)) 3i64) 1i64) 3i64)";
+            assert_eq!(run_ints("(Set Int64)", build), set(&[1, 3]));
+            assert_eq!(run_ints("Word64", &format!("(size {build})")), Value::UInt(2));
+            assert_eq!(run_ints("Bool", &format!("(contains {build} 3i64)")), Value::Bool(true));
+            assert_eq!(
+                run_ints("Bool", &format!("(contains {build} 2i64)")),
+                Value::Bool(false)
+            );
+            assert_eq!(run_ints("(Set Int64)", &format!("(remove {build} 3i64)")), set(&[1]));
+            assert_eq!(run_ints("(Set Int64)", "(remove (empty (Set Int64)) 3i64)"), set(&[]));
+        }
+
+        #[test]
+        fn test_keys_may_be_floats_strings_and_structs() {
+            assert_eq!(
+                run_main("Bool", "(contains (insert (empty (Set Float64)) 0.5f64) 0.5f64)"),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                run_main(
+                    "Word64",
+                    "(size (insert (insert (empty (Set Float64)) 0.0f64) -0.0f64))"
+                ),
+                Value::UInt(1)
+            );
+            assert_eq!(
+                run_main(
+                    "(Option Int32)",
+                    "(get (insert (empty (Map String Int32)) \"a\" 1i32) \"a\")"
+                ),
+                Value::some(Value::Int(1))
+            );
+            let program: String = "(struct Point (x Int32) (y Int32)) \
+                (function main () Bool (contains (insert (empty (Set Point)) (Point 1i32 2i32)) (Point 1i32 2i32)))"
+                .to_owned();
+            assert_eq!(run(&program).unwrap(), Value::Bool(true));
+        }
+
+        #[test]
+        fn test_options_are_built_and_matched() {
+            assert_eq!(run_main("(Option Int32)", "(Option::None Int32)"), Value::none());
+            assert_eq!(
+                run_main("(Option Int32)", "(Option::Some 4i32)"),
+                Value::some(Value::Int(4))
+            );
+            assert_eq!(
+                run_main("(Option (Option Int32))", "(Option::Some (Option::None Int32))"),
+                Value::some(Value::none())
+            );
+            let unwrap_or: &str = "(function unwrap-or ((maybe (Option Int32)) (fallback Int32)) Int32 \
+                (match maybe ((Option::Some value) value) (Option::None fallback)))";
+            for (argument, expected) in [("(Option::None Int32)", 9), ("(Option::Some 4i32)", 4)] {
+                let source: String = format!("{unwrap_or} (function main () Int32 (unwrap-or {argument} 9i32))");
+                assert_eq!(run(&source).unwrap(), Value::Int(expected));
+            }
+        }
+
+        #[test]
+        fn test_map_of_zero_one_and_many_elements() {
+            let square: &str = "(function square ((x Int64)) Int64 (* x x))";
+            for (input, expected) in [
+                ("(empty (List Int64))", ints(&[])),
+                ("(list 3i64)", ints(&[9])),
+                ("(list 1i64 2i64 3i64)", ints(&[1, 4, 9])),
+            ] {
+                let source: String = format!("{square} (function main () {INTS} (map square {input}))");
+                assert_eq!(run(&source).unwrap(), expected);
+            }
+        }
+
+        #[test]
+        fn test_map_may_change_the_type_of_the_elements() {
+            let source: &str = "(function is-positive ((x Int64)) Bool (> x 0i64)) \
+                (function main () (List Bool) (map is-positive (list -1i64 0i64 1i64)))";
+            assert_eq!(
+                run(source).unwrap(),
+                list(vec![Value::Bool(false), Value::Bool(false), Value::Bool(true)])
+            );
+        }
+
+        #[test]
+        fn test_map_and_fold_with_operators() {
+            assert_eq!(
+                run_main("(List Float64)", "(map sqrt (list 4.0f64 9.0f64))"),
+                list(vec![float(2.0), float(3.0)])
+            );
+            assert_eq!(
+                run_main("(List Bool)", "(map not (list true false))"),
+                list(vec![Value::Bool(false), Value::Bool(true)])
+            );
+            assert_eq!(
+                run_main("(List Float64)", "(map sqrt (empty (List Float64)))"),
+                list(vec![])
+            );
+            assert_eq!(run_main("Int64", "(fold + 0i64 (list 1i64 2i64 3i64))"), int(6));
+            assert_eq!(run_main("Int64", "(fold + 5i64 (empty (List Int64)))"), int(5));
+            assert_eq!(run_main("Int64", "(fold - 10i64 (list 1i64))"), int(9));
+            assert_eq!(run_main("Int64", "(fold - 10i64 (list 1i64 2i64))"), int(7));
+            assert_eq!(
+                run_main("Bool", "(fold and true (list true false true))"),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                run_main("Int64", "(fold + 0i64 (insert (insert (empty (Set Int64)) 4i64) 5i64))"),
+                int(9)
+            );
+        }
+
+        #[test]
+        fn test_fold_with_functions_over_lists_sets_and_maps() {
+            let functions: &str =
+                "(function add-entry ((total Int64) (key Int64) (value Int64)) Int64 (+ total (* key value))) \
+                (function add-element ((total Int64) (element Int64)) Int64 (+ (* total 10i64) element))";
+            let run_with = |body: &str| run(&format!("{functions} (function main () Int64 {body})")).unwrap();
+            assert_eq!(run_with("(fold add-element 0i64 (list 1i64 2i64 3i64))"), int(123));
+            assert_eq!(run_with("(fold add-element 7i64 (empty (List Int64)))"), int(7));
+            assert_eq!(
+                run_with("(fold add-element 0i64 (insert (insert (empty (Set Int64)) 2i64) 1i64))"),
+                int(12)
+            );
+            let entries: &str = "(insert (insert (empty (Map Int64 Int64)) 2i64 5i64) 3i64 7i64)";
+            assert_eq!(run_with(&format!("(fold add-entry 0i64 {entries})")), int(31));
+            assert_eq!(run_with("(fold add-entry 4i64 (empty (Map Int64 Int64)))"), int(4));
+        }
+
+        #[test]
+        fn test_functions_called_by_map_and_fold_may_call_other_functions() {
+            let source: &str = "(function double ((x Int64)) Int64 (* x 2i64)) \
+                (function quadruple ((x Int64)) Int64 (double (double x))) \
+                (function add-quadruple ((total Int64) (x Int64)) Int64 (+ total (quadruple x))) \
+                (function main () Int64 (fold add-quadruple 0i64 (map quadruple (list 1i64 2i64))))";
+            assert_eq!(run(source).unwrap(), int(4 * (4 + 8)));
+        }
+
+        #[test]
+        fn test_map_and_fold_inside_functions_called_repeatedly_and_nested() {
+            let source: &str = "(function sum ((values (List Int64))) Int64 (fold + 0i64 values)) \
+                (function double ((x Int64)) Int64 (* x 2i64)) \
+                (function sum-of-doubles ((values (List Int64))) Int64 (sum (map double values))) \
+                (function main () Int64 \
+                  (fold + 0i64 (map sum-of-doubles (list (list 1i64 2i64) (empty (List Int64)) (list 3i64)))))";
+            assert_eq!(run(source).unwrap(), int(12));
+        }
+
+        #[test]
+        fn test_fold_accumulates_structured_values() {
+            let source: &str = "(struct Totals (count Int64) (sum Int64)) \
+                (function tally ((totals Totals) (x Int64)) Totals (Totals (+ totals.count 1i64) (+ totals.sum x))) \
+                (function main () Totals (fold tally (Totals 0i64 0i64) (list 5i64 6i64)))";
+            assert_eq!(run(source).unwrap(), Value::Struct(vec![int(2), int(11)].into()));
+        }
+
+        #[test]
+        fn test_the_sum_of_squares_of_the_design() {
+            let source: &str = "(function square ((x Float64)) Float64 (* x x)) \
+                (function sum-of-squares ((values (List Float64))) Float64 (fold + 0.0f64 (map square values))) \
+                (function main () Float64 (sum-of-squares (list 1.0f64 2.0f64 3.0f64)))";
+            assert_eq!(run(source).unwrap(), float(14.0));
+        }
+
+        #[test]
+        fn test_errors_in_called_functions_stop_the_program() {
+            let divide: &str = "(function invert ((x Int64)) Int64 (/ 1i64 x))";
+            assert_eq!(
+                run(&format!(
+                    "{divide} (function main () (List Int64) (map invert (list 1i64 0i64)))"
+                )),
+                Err(VmError::DivideByZero)
+            );
+            assert_eq!(
+                run("(function main () Int64 (fold / 1i64 (list 0i64)))"),
+                Err(VmError::DivideByZero)
+            );
+            assert_eq!(
+                run("(function main () (List Float64) (map sqrt (list -1.0f64)))"),
+                Err(VmError::NegativeSquareRoot)
+            );
+            assert_eq!(
+                run(&format!(
+                    "{divide} (function main () Int64 (fold + 0i64 (map invert (list 1i64 0i64))))"
+                )),
+                Err(VmError::DivideByZero)
+            );
+        }
+
+        #[test]
+        fn test_a_loop_function_counts_toward_the_call_depth() {
+            let program: Program = compile(
+                "(function square ((x Int64)) Int64 (* x x)) \
+                 (function main () (List Int64) (map square (list 1i64)))",
+            );
+            assert_eq!(program.max_call_depth(), 2);
+            assert!(program.instructions().contains(&OpCode::MapFunction(0)));
+        }
+
+        #[test]
+        fn test_compilation_of_collections_emits_one_instruction_per_node() {
+            let program: Program = compile("(function main () Word64 (size (list 1i64 2i64)))");
+            // Two constants, `MakeList`, `CallCollection`, and `Return`.
+            assert_eq!(program.instructions().len(), 5);
         }
     }
 }

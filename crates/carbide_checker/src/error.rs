@@ -1,4 +1,4 @@
-use carbide_ast::{Builtin, Depth, FunctionName, VariableName};
+use carbide_ast::{Builtin, Depth, FunctionName, HigherOrder, VariableName};
 use carbide_parser::Span;
 use carbide_types::{FieldName, VariantName};
 use smol_str::SmolStr;
@@ -48,8 +48,22 @@ pub enum CheckErrorKind {
     ExpressionTooDeep { maximum: Depth },
     #[error("Type `{0}` is already defined")]
     DuplicateType(SmolStr),
+    #[error("`{0}` is built into the language and cannot be the name of a type")]
+    ReservedTypeName(SmolStr),
     #[error("Type `{0}` is not defined")]
     UnknownType(SmolStr),
+    #[error("Type `{type_constructor}` takes {expected} type argument(s), found {found}")]
+    TypeArgumentCount {
+        type_constructor: SmolStr,
+        expected: usize,
+        found: usize,
+    },
+    #[error("`(empty Type)` needs a `List`, `Map`, or `Set` type, found `{0}`")]
+    NotACollectionType(SmolStr),
+    #[error(
+        "`Option::Some` and `Option::None` match values of an `Option` type, but the matched value has type `{0}`"
+    )]
+    NotAnOption(SmolStr),
     #[error("Type `{0}` contains itself, directly or indirectly")]
     RecursiveType(SmolStr),
     #[error("Struct `{struct_name}` has the field `{field_name}` more than once")]
@@ -114,6 +128,10 @@ pub enum CheckErrorKind {
         requirement: &'static str,
         found: String,
     },
+    #[error("The first argument of `{higher_order}` must be the name of a function")]
+    FunctionNameExpected { higher_order: HigherOrder },
+    #[error("Function `{function}` cannot be used here: {reason}")]
+    InvalidFunctionArgument { function: FunctionName, reason: String },
     #[error("A `match` needs at least one arm")]
     NoMatchArms,
     #[error("The `match` does not cover every case, for example {witness}")]

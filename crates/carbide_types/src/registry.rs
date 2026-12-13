@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 struct RegistryState {
     types: HashMap<TypeId, Arc<TypeKind>>,
     named_types: HashMap<TypeName, TypeId>,
+    interned_types: HashMap<TypeKind, TypeId>,
     next_type_id: u32,
 }
 
@@ -19,6 +20,7 @@ impl RegistryState {
         let mut state: Self = Self {
             types: HashMap::new(),
             named_types: HashMap::new(),
+            interned_types: HashMap::new(),
             next_type_id: TypeId::FIRST_DYNAMIC,
         };
         for primitive_type in PrimitiveType::ALL {
@@ -54,14 +56,39 @@ impl RegistryState {
         Ok(assigned_type_id)
     }
 
+    /// Returns the `TypeId` of the structurally identified `type_kind`, registering it first if it is new.
+    fn intern(&mut self, type_kind: TypeKind) -> TypeId {
+        if let Some(&existing_type_id) = self.interned_types.get(&type_kind) {
+            return existing_type_id;
+        }
+        let assigned_type_id: TypeId = self.allocate_type_id();
+        self.types.insert(assigned_type_id, Arc::new(type_kind.clone()));
+        self.interned_types.insert(type_kind, assigned_type_id);
+        assigned_type_id
+    }
+
     fn render_type_name(&self, type_identifier: TypeId) -> Option<SmolStr> {
         let rendered: String = match &**self.types.get(&type_identifier)? {
             TypeKind::Primitive(primitive_type) => primitive_type.name().to_string(),
             TypeKind::NewType(definition) => definition.name().to_string(),
             TypeKind::Struct(definition) => definition.name().to_string(),
             TypeKind::Enum(definition) => definition.name().to_string(),
+            TypeKind::List(element_id) => self.render_applied("List", &[*element_id])?,
+            TypeKind::Map(key_id, value_id) => self.render_applied("Map", &[*key_id, *value_id])?,
+            TypeKind::Set(element_id) => self.render_applied("Set", &[*element_id])?,
+            TypeKind::Option(element_id) => self.render_applied("Option", &[*element_id])?,
         };
         Some(SmolStr::new(rendered))
+    }
+
+    fn render_applied(&self, constructor: &str, argument_ids: &[TypeId]) -> Option<String> {
+        let mut rendered: String = format!("({constructor}");
+        for &argument_id in argument_ids {
+            rendered.push(' ');
+            rendered.push_str(self.render_type_name(argument_id)?.as_str());
+        }
+        rendered.push(')');
+        Some(rendered)
     }
 }
 
@@ -107,6 +134,32 @@ impl TypeRegistry {
             .insert_named_type(enum_name, TypeKind::Enum(enum_definition))
     }
 
+    pub fn get_or_register_list(&self, element_type_id: TypeId) -> TypeId {
+        self.get_or_register(TypeKind::List(element_type_id))
+    }
+
+    pub fn get_or_register_option(&self, element_type_id: TypeId) -> TypeId {
+        self.get_or_register(TypeKind::Option(element_type_id))
+    }
+
+    pub fn get_or_register_map(&self, key_type_id: TypeId, value_type_id: TypeId) -> TypeId {
+        self.get_or_register(TypeKind::Map(key_type_id, value_type_id))
+    }
+
+    pub fn get_or_register_set(&self, element_type_id: TypeId) -> TypeId {
+        self.get_or_register(TypeKind::Set(element_type_id))
+    }
+
+    // Interning is a get-or-insert, so the read lock only serves to skip the write lock when the type
+    // already exists. `intern` looks again under the write lock, because another thread may have
+    // registered the type in between.
+    fn get_or_register(&self, type_kind: TypeKind) -> TypeId {
+        if let Some(&existing_type_id) = self.read().interned_types.get(&type_kind) {
+            return existing_type_id;
+        }
+        self.write().intern(type_kind)
+    }
+
     #[must_use]
     pub fn find_type_id(&self, name: &str) -> Option<TypeId> {
         self.read().named_types.get(&TypeName::new(name)).copied()
@@ -141,6 +194,7 @@ mod tests {
     use super::*;
     use crate::kind::{FieldDef, VariantDef};
     use crate::name::{EnumName, FieldName, NewTypeName, StructName, VariantName};
+    use std::collections::HashSet;
     use std::sync::Arc;
     use std::thread;
 
@@ -152,11 +206,19 @@ mod tests {
         let user_id: TypeId = registry
             .register_new_type(NewTypeDef::new("UserId", TypeId::STRING))
             .unwrap();
+        let list: TypeId = registry.get_or_register_list(shape);
+        let option: TypeId = registry.get_or_register_option(user_id);
+        let map: TypeId = registry.get_or_register_map(TypeId::STRING, list);
+        let set: TypeId = registry.get_or_register_set(TypeId::UNIT);
         let expected: Vec<(TypeId, &str)> = vec![
             (TypeId::F64, "Float64"),
             (point, "Point"),
             (shape, "Shape"),
             (user_id, "UserId"),
+            (list, "(List Shape)"),
+            (option, "(Option UserId)"),
+            (map, "(Map String (List Shape))"),
+            (set, "(Set ())"),
         ];
         for (type_identifier, name) in expected {
             assert_eq!(registry.type_name(type_identifier), Some(SmolStr::new(name)));
@@ -170,6 +232,8 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(registry.type_name(foreign), None);
+        let dangling: TypeId = registry.get_or_register_list(foreign);
+        assert_eq!(registry.type_name(dangling), None);
     }
 
     #[test]
@@ -308,5 +372,64 @@ mod tests {
     fn test_type_registry_default() {
         let registry: TypeRegistry = TypeRegistry::default();
         assert!(registry.contains_type_id(TypeId::BOOL));
+    }
+
+    #[test]
+    fn test_container_interning_cardinality() {
+        let registry: TypeRegistry = TypeRegistry::new();
+
+        let list_of_float: TypeId = registry.get_or_register_list(TypeId::F64);
+        let list_of_float_again: TypeId = registry.get_or_register_list(TypeId::F64);
+        let list_of_bool: TypeId = registry.get_or_register_list(TypeId::BOOL);
+        let set_of_float: TypeId = registry.get_or_register_set(TypeId::F64);
+        let option_of_float: TypeId = registry.get_or_register_option(TypeId::F64);
+        let map_of_string_to_int: TypeId = registry.get_or_register_map(TypeId::STRING, TypeId::I32);
+        let map_of_int_to_string: TypeId = registry.get_or_register_map(TypeId::I32, TypeId::STRING);
+
+        assert_eq!(list_of_float, list_of_float_again);
+        let distinct: HashSet<TypeId> = HashSet::from([
+            list_of_float,
+            list_of_bool,
+            set_of_float,
+            option_of_float,
+            map_of_string_to_int,
+            map_of_int_to_string,
+        ]);
+        assert_eq!(distinct.len(), 6);
+        assert_eq!(
+            registry.get_kind(map_of_string_to_int).as_deref(),
+            Some(&TypeKind::Map(TypeId::STRING, TypeId::I32))
+        );
+    }
+
+    #[test]
+    fn test_intern_returns_the_existing_type_id() {
+        let mut state: RegistryState = RegistryState::new();
+        let first: TypeId = state.intern(TypeKind::List(TypeId::U8));
+        let second: TypeId = state.intern(TypeKind::List(TypeId::U8));
+        let other: TypeId = state.intern(TypeKind::Set(TypeId::U8));
+        assert_eq!(first, second);
+        assert_ne!(first, other);
+    }
+
+    #[test]
+    fn test_concurrent_container_interning() {
+        const THREAD_COUNT: usize = 8;
+        let registry: Arc<TypeRegistry> = Arc::new(TypeRegistry::new());
+        let handles: Vec<thread::JoinHandle<(TypeId, TypeId)>> = (0..THREAD_COUNT)
+            .map(|_| {
+                let registry: Arc<TypeRegistry> = Arc::clone(&registry);
+                thread::spawn(move || {
+                    (
+                        registry.get_or_register_list(TypeId::F64),
+                        registry.get_or_register_map(TypeId::STRING, TypeId::BOOL),
+                    )
+                })
+            })
+            .collect();
+        let results: Vec<(TypeId, TypeId)> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+
+        assert_ne!(results[0].0, results[0].1);
+        assert!(results.iter().all(|result| *result == results[0]));
     }
 }

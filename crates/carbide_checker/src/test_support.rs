@@ -1,16 +1,19 @@
 //! Helpers shared by the tests of the checker.
 
+use crate::builtin::Builtins;
 use crate::checker::Checker;
+use crate::collection_builtin::CollectionBuiltins;
 use crate::error::{CheckError, CheckErrorKind};
 use crate::function_table::FunctionTable;
 use crate::type_declarations::TypeDeclarations;
 use crate::type_lookup::TypeLookup;
 use carbide_ast::{
-    Builtin, Callee, FunctionDefinition, MatchPattern, Module, NodeKind, NodeRef, ParameterDefinition,
-    PatternConstructor, VariableName,
+    BinaryOperator, Callee, FunctionDefinition, FunctionReference, HigherOrder, MatchPattern, Module, NodeKind,
+    NodeRef, Operator, ParameterDefinition, PatternConstructor, UnaryOperator, VariableName,
 };
 use carbide_parser::{
-    ConstructorName, ExpressionKind, FunctionDeclaration, NestingLimit, Pattern, Spanned, SyntaxTree, TypeReference,
+    ConstructorName, ExpressionKind, FunctionDeclaration, NestingLimit, Pattern, PatternKind, Spanned, SyntaxTree,
+    TypeReference,
 };
 use carbide_types::{FieldDef, TypeId, TypeKind, TypeRegistry, VariantIndex};
 use std::collections::HashMap;
@@ -46,6 +49,27 @@ pub(crate) fn body_source(body: &str) -> String {
     )
 }
 
+/// A program of one function whose body is `body` and whose result has the type `return_type`. The function takes
+/// collections and a few other values, and other functions are available to call.
+pub(crate) fn collection_source(return_type: &str, body: &str) -> String {
+    format!(
+        "(struct Point (x Float64) (y Float64)) (new-type Meters Float64) \
+         (function square ((value Float64)) Float64 (* value value)) \
+         (function length ((point Point)) Float64 (sqrt (+ (square point.x) (square point.y)))) \
+         (function add-entry ((total Float64) (key String) (value Float64)) Float64 (+ total value)) \
+         (function main ((floats (List Float64)) (names (Map String Float64)) (letters (Set Char)) \
+                         (maybe (Option Float64)) (points (List Point))) {return_type} {body})"
+    )
+}
+
+pub(crate) fn module_with_collection_body(return_type: &str, body: &str) -> Module {
+    module(&collection_source(return_type, body))
+}
+
+pub(crate) fn collection_error(return_type: &str, body: &str) -> CheckErrorKind {
+    error_kind(&collection_source(return_type, body))
+}
+
 pub(crate) fn module_with_body(body: &str) -> Module {
     module(&body_source(body))
 }
@@ -60,9 +84,10 @@ fn function_body(text: &str) -> ExpressionKind {
     declaration.body().item().clone()
 }
 
+/// The name of a constructor. Patterns are used to write it, because `None` alone is not an expression.
 pub(crate) fn constructor(text: &str) -> ConstructorName {
-    match function_body(text) {
-        ExpressionKind::Construct { constructor, .. } => constructor.item().clone(),
+    match pattern(text).item() {
+        PatternKind::Constructor { constructor, .. } => constructor.item().clone(),
         other => panic!("not a constructor: {other:?}"),
     }
 }
@@ -98,6 +123,10 @@ impl TypeFixture {
 
     pub(crate) fn lookup(&self) -> TypeLookup<'_> {
         TypeLookup::new(&self.registry)
+    }
+
+    pub(crate) fn registry(&self) -> &TypeRegistry {
+        &self.registry
     }
 
     pub(crate) fn type_id(&self, name: &str) -> TypeId {
@@ -153,6 +182,13 @@ impl Verifier<'_> {
             (PatternConstructor::NewType { .. }, TypeKind::NewType(definition)) => vec![definition.wrapped_type_id()],
             (PatternConstructor::Variant { variant_index, .. }, TypeKind::Enum(definition)) => {
                 definition.variant(variant_index).unwrap().payload_types().to_vec()
+            }
+            (PatternConstructor::Variant { variant_index, .. }, TypeKind::Option(element_type_id)) => {
+                if variant_index == VariantIndex::NONE {
+                    Vec::new()
+                } else {
+                    vec![*element_type_id]
+                }
             }
             (constructor, kind) => panic!("{constructor:?} does not construct {kind:?}"),
         }
@@ -211,6 +247,38 @@ impl Verifier<'_> {
             NodeKind::ConstructNewType { new_type_id } => {
                 self.visit_construction(PatternConstructor::NewType { new_type_id }, &children, type_id, scope);
             }
+            NodeKind::EmptyList => {
+                self.visit_empty(&children, type_id, |kind: &TypeKind| matches!(kind, TypeKind::List(_)))
+            }
+            NodeKind::EmptyMap => {
+                self.visit_empty(&children, type_id, |kind: &TypeKind| matches!(kind, TypeKind::Map(..)))
+            }
+            NodeKind::EmptySet => {
+                self.visit_empty(&children, type_id, |kind: &TypeKind| matches!(kind, TypeKind::Set(_)))
+            }
+            NodeKind::Map { function } => {
+                assert_eq!(children.len(), 1);
+                let collection_type_id: TypeId = self.visit(children[0], scope);
+                let parameter_type_ids: Vec<TypeId> =
+                    self.function_parameters(HigherOrder::Map, None, collection_type_id);
+                let result_type_id: TypeId = self.function_result(&function, &parameter_type_ids);
+                assert_eq!(
+                    self.module.registry().get_kind(type_id).as_deref(),
+                    Some(&TypeKind::List(result_type_id))
+                );
+            }
+            NodeKind::Fold { function } => {
+                assert_eq!(children.len(), 2);
+                let accumulator_type_id: TypeId = self.visit(children[0], scope);
+                let collection_type_id: TypeId = self.visit(children[1], scope);
+                let parameter_type_ids: Vec<TypeId> =
+                    self.function_parameters(HigherOrder::Fold, Some(accumulator_type_id), collection_type_id);
+                assert_eq!(
+                    self.function_result(&function, &parameter_type_ids),
+                    accumulator_type_id
+                );
+                assert_eq!(type_id, accumulator_type_id);
+            }
             NodeKind::FieldAccess { field_index } => {
                 let instance_type_id: TypeId = self.visit(children[0], scope);
                 let constructor: PatternConstructor = PatternConstructor::Struct {
@@ -221,22 +289,80 @@ impl Verifier<'_> {
             }
             NodeKind::Match { patterns } => self.visit_match(&patterns, &children, type_id, scope),
             NodeKind::Call {
-                callee: Callee::Builtin(builtin),
+                callee: Callee::Operator(operator),
             } => {
                 let operand_type_ids: Vec<TypeId> = self.visit_all(&children, scope);
-                let expected: TypeId = match builtin {
-                    Builtin::Add
-                    | Builtin::Subtract
-                    | Builtin::Multiply
-                    | Builtin::Divide
-                    | Builtin::Remainder
-                    | Builtin::SquareRoot => operand_type_ids[0],
-                    _ => TypeId::BOOL,
+                let expected: TypeId = match operator {
+                    Operator::Unary(UnaryOperator::SquareRoot)
+                    | Operator::Binary(
+                        BinaryOperator::Add
+                        | BinaryOperator::Subtract
+                        | BinaryOperator::Multiply
+                        | BinaryOperator::Divide
+                        | BinaryOperator::Remainder,
+                    ) => operand_type_ids[0],
+                    Operator::Unary(UnaryOperator::Not)
+                    | Operator::Binary(
+                        BinaryOperator::LessThan
+                        | BinaryOperator::LessThanOrEqual
+                        | BinaryOperator::GreaterThan
+                        | BinaryOperator::GreaterThanOrEqual
+                        | BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::And
+                        | BinaryOperator::Or
+                        | BinaryOperator::Xor,
+                    ) => TypeId::BOOL,
                 };
-                assert_eq!(expected, type_id, "{builtin}");
+                assert_eq!(expected, type_id, "{operator}");
+            }
+            NodeKind::Call {
+                callee: Callee::Collection(operation),
+            } => {
+                let operand_type_ids: Vec<TypeId> = self.visit_all(&children, scope);
+                let lookup: TypeLookup = TypeLookup::new(self.module.registry());
+                let expected: TypeId = CollectionBuiltins::result_type(lookup, operation, &operand_type_ids).unwrap();
+                assert_eq!(expected, type_id, "{operation}");
             }
         }
         type_id
+    }
+
+    fn visit_empty(&self, children: &[NodeRef<'_>], type_id: TypeId, is_expected_kind: impl Fn(&TypeKind) -> bool) {
+        assert!(children.is_empty());
+        assert!(is_expected_kind(&self.module.registry().get_kind(type_id).unwrap()));
+    }
+
+    fn function_parameters(
+        &self,
+        higher_order: HigherOrder,
+        accumulator_type_id: Option<TypeId>,
+        collection_type_id: TypeId,
+    ) -> Vec<TypeId> {
+        let lookup: TypeLookup = TypeLookup::new(self.module.registry());
+        CollectionBuiltins::function_parameter_types(lookup, higher_order, accumulator_type_id, collection_type_id)
+            .expect("the collection is one that the operation works on")
+    }
+
+    /// The type that calling `function` with arguments of the types `parameter_type_ids` gives.
+    fn function_result<O: Into<Operator> + Copy>(
+        &self,
+        function: &FunctionReference<O>,
+        parameter_type_ids: &[TypeId],
+    ) -> TypeId {
+        match function {
+            FunctionReference::Defined(function_name) => {
+                let definition: &FunctionDefinition = self.module.find_function(function_name.as_str()).unwrap();
+                let declared: Vec<TypeId> = definition
+                    .parameters()
+                    .iter()
+                    .map(ParameterDefinition::type_id)
+                    .collect();
+                assert_eq!(declared, parameter_type_ids);
+                definition.return_type_id()
+            }
+            FunctionReference::Operator(operator) => Builtins::result_type(*operator, parameter_type_ids).unwrap(),
+        }
     }
 
     fn visit_construction(
@@ -287,5 +413,16 @@ impl Verifier<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constructor;
+
+    #[test]
+    #[should_panic(expected = "not a constructor")]
+    fn test_a_variable_is_not_a_constructor() {
+        let _ = constructor("variable");
     }
 }

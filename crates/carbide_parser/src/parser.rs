@@ -46,6 +46,10 @@ const ENUM_USAGE: &str = "(enum Name variant...)";
 const VARIANT_USAGE: &str = "(Name Type...)";
 const FUNCTION_USAGE: &str = "(function name ((parameter Type)...) ReturnType body)";
 const PARAMETER_USAGE: &str = "(name Type)";
+const APPLIED_TYPE_USAGE: &str = "(Constructor Type...)";
+const EMPTY_USAGE: &str = "(empty Type)";
+const NONE_USAGE: &str = "(Option::None Type)";
+const NONE: &str = "Option::None";
 const LET_USAGE: &str = "(let ((name value)...) body)";
 const BINDING_USAGE: &str = "(name value)";
 const IF_USAGE: &str = "(if condition consequent alternative)";
@@ -197,6 +201,20 @@ impl Form {
         const EXPECTED: &str = "a type name";
         match self.item() {
             FormKind::List(items) if items.is_empty() => Ok(Spanned::new(TypeReference::Unit, self.span())),
+            FormKind::List(items) => {
+                let constructor: Spanned<TypeName> = items[0].symbol(EXPECTED)?.type_name()?;
+                if items.len() == 1 {
+                    return Err(self.malformed(APPLIED_TYPE_USAGE));
+                }
+                let arguments: Vec<Spanned<TypeReference>> = Form::parse_each(&items[1..], Self::type_reference)?;
+                Ok(Spanned::new(
+                    TypeReference::Applied {
+                        constructor: constructor.into_item(),
+                        arguments,
+                    },
+                    self.span(),
+                ))
+            }
             _ => Ok(self.symbol(EXPECTED)?.type_name()?.map(TypeReference::Named)),
         }
     }
@@ -215,7 +233,9 @@ impl Definition {
             Some(Keyword::Struct) => Self::Struct(StructDeclaration::parse(form, operands)?),
             Some(Keyword::Enum) => Self::Enum(EnumDeclaration::parse(form, operands)?),
             Some(Keyword::Function) => Self::Function(FunctionDeclaration::parse(form, operands)?),
-            Some(Keyword::Let | Keyword::If | Keyword::Match) | None => return Err(head.unexpected(DEFINITION)),
+            Some(Keyword::Let | Keyword::If | Keyword::Match | Keyword::Empty) | None => {
+                return Err(head.unexpected(DEFINITION))
+            }
         };
         Ok(Spanned::new(definition, form.span()))
     }
@@ -294,13 +314,19 @@ impl Expression {
         let kind: ExpressionKind = match form.item() {
             FormKind::Literal(literal) => ExpressionKind::Literal(literal.clone()),
             FormKind::FieldAccess { instance, fields } => return Self::parse_field_access(instance, fields),
-            FormKind::Symbol(_) => match form.name_or_constructor("a variable or constructor")? {
-                NameOrConstructor::Name(name) => ExpressionKind::Variable(name.into_item()),
-                NameOrConstructor::Constructor(constructor) => ExpressionKind::Construct {
-                    constructor,
-                    arguments: Vec::new(),
-                },
-            },
+            FormKind::Symbol(_) => {
+                let symbol: Spanned<Symbol> = form.symbol("a variable or constructor")?;
+                if symbol.item().is_written_as(NONE) {
+                    return Err(form.malformed(NONE_USAGE));
+                }
+                match symbol.name_or_constructor() {
+                    NameOrConstructor::Name(name) => ExpressionKind::Variable(name.into_item()),
+                    NameOrConstructor::Constructor(constructor) => ExpressionKind::Construct {
+                        constructor,
+                        arguments: Vec::new(),
+                    },
+                }
+            }
             FormKind::List(items) => match items.split_first() {
                 None => ExpressionKind::Literal(LiteralValue::Unit),
                 Some((head, operands)) => ExpressionKind::parse_list(form, head, operands)?,
@@ -336,6 +362,7 @@ impl ExpressionKind {
             Some(Keyword::Let) => Self::parse_let(form, operands),
             Some(Keyword::If) => Self::parse_if(form, operands),
             Some(Keyword::Match) => Self::parse_match(form, operands),
+            Some(Keyword::Empty) => Self::parse_empty(form, operands),
             Some(Keyword::NewType | Keyword::Struct | Keyword::Enum | Keyword::Function) | None => {
                 Self::parse_application(head, operands)
             }
@@ -344,11 +371,34 @@ impl ExpressionKind {
 
     fn parse_application(head: &Form, operands: &[Form]) -> Result<Self, ParseError> {
         const EXPECTED: &str = "a function or constructor name";
-        let callee: NameOrConstructor<FunctionName> = head.name_or_constructor(EXPECTED)?;
+        let symbol: Spanned<Symbol> = head.symbol(EXPECTED)?;
+        if symbol.item().is_written_as(NONE) {
+            return Self::parse_empty_option(head, operands);
+        }
+        let callee: NameOrConstructor<FunctionName> = symbol.name_or_constructor();
         let arguments: Vec<Expression> = Form::parse_each(operands, Expression::parse)?;
         Ok(match callee {
             NameOrConstructor::Name(function) => Self::Call { function, arguments },
             NameOrConstructor::Constructor(constructor) => Self::Construct { constructor, arguments },
+        })
+    }
+
+    fn parse_empty(form: &Form, operands: &[Form]) -> Result<Self, ParseError> {
+        let [collection_type] = operands else {
+            return Err(form.malformed(EMPTY_USAGE));
+        };
+        Ok(Self::Empty {
+            collection_type: collection_type.type_reference()?,
+        })
+    }
+
+    /// `head` is the `None` of `(Option::None Type)`.
+    fn parse_empty_option(head: &Form, operands: &[Form]) -> Result<Self, ParseError> {
+        let [element_type] = operands else {
+            return Err(head.malformed(NONE_USAGE));
+        };
+        Ok(Self::EmptyOption {
+            element_type: element_type.type_reference()?,
         })
     }
 
@@ -427,9 +477,11 @@ impl Pattern {
 
 #[cfg(test)]
 mod tests {
+    use super::APPLIED_TYPE_USAGE;
     use super::ARM_USAGE;
     use super::BINDING_USAGE;
     use super::DEFINITION;
+    use super::EMPTY_USAGE;
     use super::ENUM_USAGE;
     use super::FIELD_USAGE;
     use super::FUNCTION_USAGE;
@@ -437,6 +489,7 @@ mod tests {
     use super::LET_USAGE;
     use super::MATCH_USAGE;
     use super::NEW_TYPE_USAGE;
+    use super::NONE_USAGE;
     use super::PARAMETER_USAGE;
     use super::STRUCT_USAGE;
     use super::VARIANT_USAGE;
@@ -590,7 +643,8 @@ mod tests {
         assert_malformed("(new-type A)", NEW_TYPE_USAGE, 1);
         assert_malformed("(new-type A Int32 Int32)", NEW_TYPE_USAGE, 1);
         assert_expected("(new-type 1i32 Int32)", "a new-type name", FormDescription::Literal, 11);
-        assert_expected("(new-type A (value Int32))", "a type name", FormDescription::List, 13);
+        let lowercase_constructor: ParseErrorKind = ParseErrorKind::NotCapitalized(Symbol::new("value").unwrap());
+        assert_error("(new-type A (value Int32))", &lowercase_constructor, 14);
         let lowercase: ParseErrorKind = ParseErrorKind::NotCapitalized(Symbol::new("a").unwrap());
         assert_error("(new-type a Int32)", &lowercase, 11);
         assert_error("(struct new-type)", &ParseErrorKind::ReservedWord(Keyword::NewType), 9);
@@ -831,6 +885,101 @@ mod tests {
         assert_eq!(construction(&parse_body("(Pair a b)")).1.len(), 2);
     }
 
+    fn applied(type_reference: &TypeReference) -> (&str, Vec<&TypeReference>) {
+        expect_shape!(
+            type_reference,
+            TypeReference::Applied { constructor, arguments } => (
+                constructor.as_str(),
+                arguments.iter().map(|argument| argument.item()).collect()
+            )
+        )
+    }
+
+    #[test]
+    fn test_applied_types_with_one_and_many_arguments_and_nesting() {
+        let declaration: StructDeclaration = parse_struct("(struct A (x (List Int32)) (y (Map String (Set ()))))");
+        let (constructor, arguments): (&str, Vec<&TypeReference>) =
+            applied(declaration.fields()[0].declared_type().item());
+        assert_eq!((constructor, arguments), ("List", vec![&named("Int32")]));
+        let (constructor, arguments): (&str, Vec<&TypeReference>) =
+            applied(declaration.fields()[1].declared_type().item());
+        assert_eq!(constructor, "Map");
+        assert_eq!(arguments[0], &named("String"));
+        assert_eq!(applied(arguments[1]), ("Set", vec![&TypeReference::Unit]));
+    }
+
+    #[test]
+    fn test_malformed_applied_types() {
+        assert_malformed("(struct A (x (List)))", APPLIED_TYPE_USAGE, 14);
+        assert_expected(
+            "(struct A (x (List 1i32)))",
+            "a type name",
+            FormDescription::Literal,
+            20,
+        );
+        assert_error(
+            "(struct A (x (list Int32)))",
+            &ParseErrorKind::NotCapitalized(Symbol::new("list").unwrap()),
+            15,
+        );
+        assert_error(
+            "(struct A (x (Shape::Circle Int32)))",
+            &ParseErrorKind::QualifiedName(Symbol::new("Shape::Circle").unwrap()),
+            15,
+        );
+    }
+
+    #[test]
+    fn test_empty_collections() {
+        let expression: Expression = parse_body("(empty (List Int32))");
+        let collection_type: &Spanned<TypeReference> =
+            expect_shape!(expression.item(), ExpressionKind::Empty { collection_type } => collection_type);
+        assert_eq!(applied(collection_type.item()), ("List", vec![&named("Int32")]));
+        assert_malformed("(function f () Int32 (empty))", EMPTY_USAGE, 22);
+        assert_malformed("(function f () Int32 (empty (List Int32) 1i32))", EMPTY_USAGE, 22);
+        assert_error(
+            "(function f () Int32 empty)",
+            &ParseErrorKind::ReservedWord(Keyword::Empty),
+            22,
+        );
+        assert_expected(
+            "(function f () Int32 (empty 1i32))",
+            "a type name",
+            FormDescription::Literal,
+            29,
+        );
+    }
+
+    #[test]
+    fn test_none_needs_an_element_type() {
+        let expression: Expression = parse_body("(Option::None Float64)");
+        let element_type: &Spanned<TypeReference> =
+            expect_shape!(expression.item(), ExpressionKind::EmptyOption { element_type } => element_type);
+        assert_eq!(element_type.item(), &named("Float64"));
+        assert_malformed("(function f () Int32 Option::None)", NONE_USAGE, 22);
+        assert_malformed("(function f () Int32 (Option::None))", NONE_USAGE, 23);
+        assert_malformed("(function f () Int32 (Option::None Int32 Int32))", NONE_USAGE, 23);
+        assert_expected(
+            "(function f () Int32 (Option::None 1i32))",
+            "a type name",
+            FormDescription::Literal,
+            36,
+        );
+    }
+
+    #[test]
+    fn test_some_is_an_ordinary_constructor_and_none_is_an_ordinary_pattern() {
+        let expression: Expression = parse_body("(Option::Some 1i32)");
+        assert_eq!(construction(&expression).0, "Option::Some");
+        let matched: Expression = parse_body("(match x ((Option::Some y) y) (Option::None 0i32))");
+        let arms: &Vec<MatchArm> = expect_shape!(matched.item(), ExpressionKind::Match { arms, .. } => arms);
+        assert_eq!(constructor(arms[0].pattern()).0, "Option::Some");
+        assert_eq!(
+            constructor(arms[1].pattern()),
+            ("Option::None".to_string(), [].as_slice())
+        );
+    }
+
     #[test]
     fn test_names_that_must_be_capitalized() {
         for (source, name, column) in [
@@ -964,7 +1113,12 @@ mod tests {
     fn test_misplaced_forms() {
         assert_expected("(struct 1i32)", "a struct name", FormDescription::Literal, 9);
         assert_expected("(struct A (1i32 Int32))", "a field name", FormDescription::Literal, 12);
-        assert_expected("(struct A (x (List Int32)))", "a type name", FormDescription::List, 14);
+        assert_expected(
+            "(struct A (x (1i32 Int32)))",
+            "a type name",
+            FormDescription::Literal,
+            15,
+        );
         assert_expected("(enum A (B 1i32))", "a type name", FormDescription::Literal, 12);
         assert_expected(
             "(function f ((a 1i32)) Int32 a)",

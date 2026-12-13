@@ -94,6 +94,12 @@ impl ConstructorName {
     }
 }
 
+impl PartialEq<str> for TypeName {
+    fn eq(&self, other: &str) -> bool {
+        self.0.is_written_as(other)
+    }
+}
+
 impl Display for ConstructorName {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match self {
@@ -112,6 +118,11 @@ pub enum TypeReference {
     /// `()`
     Unit,
     Named(TypeName),
+    /// A type constructor applied to types, such as `(List Float64)`. There is at least one argument.
+    Applied {
+        constructor: TypeName,
+        arguments: Vec<Spanned<TypeReference>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,6 +331,14 @@ pub enum ExpressionKind {
     Call {
         function: Spanned<FunctionName>,
         arguments: Vec<Expression>,
+    },
+    /// `(empty Type)`: the empty list, map, or set of that type.
+    Empty {
+        collection_type: Spanned<TypeReference>,
+    },
+    /// `(Option::None Type)`: the absent value of the option type whose elements have that type.
+    EmptyOption {
+        element_type: Spanned<TypeReference>,
     },
     /// A struct or enum value, built by its constructor.
     Construct {

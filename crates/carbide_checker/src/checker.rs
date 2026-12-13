@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn test_module_with_many_definitions_keeps_source_order() {
-        let source: &str = "(function second () Int32 (first)) (struct Point) (function first () Int32 1i32) \
+        let source: &str = "(function second () Int32 (alpha)) (struct Point) (function alpha () Int32 1i32) \
                             (enum Shape (Dot)) (new-type Meters Float64) (function third () Int32 (second))";
         let checked: Module = module(source);
         let names: Vec<&str> = checked
@@ -75,7 +75,7 @@ mod tests {
             .iter()
             .map(|function: &FunctionDefinition| function.name().as_str())
             .collect();
-        assert_eq!(names, vec!["second", "first", "third"]);
+        assert_eq!(names, vec!["second", "alpha", "third"]);
         let types: Vec<SmolStr> = checked
             .defined_type_ids()
             .iter()

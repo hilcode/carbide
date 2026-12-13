@@ -224,10 +224,15 @@ impl EnumDef {
 }
 
 /// A position in the variants of one `EnumDef`, which has at most `u16::MAX` of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VariantIndex(u16);
 
 impl VariantIndex {
+    /// The index of `None` in the values of an `Option` type.
+    pub const NONE: Self = Self(0);
+    /// The index of `Some` in the values of an `Option` type.
+    pub const SOME: Self = Self(1);
+
     /// Makes an index without an enum to take it from, for tests of code that handles variants.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
@@ -243,6 +248,11 @@ pub enum TypeKind {
     NewType(NewTypeDef),
     Struct(StructDef),
     Enum(EnumDef),
+    List(TypeId),
+    Map(TypeId, TypeId),
+    Set(TypeId),
+    /// A value that is either absent (`None`, variant 0) or present (`Some`, variant 1).
+    Option(TypeId),
 }
 
 #[cfg(test)]

@@ -14,8 +14,8 @@ mod node_ref;
 mod pattern;
 
 pub use buffer::{AstBuffer, AstBuilder};
-pub use builtin::Builtin;
-pub use callee::Callee;
+pub use builtin::{BinaryOperator, Builtin, CollectionOperation, HigherOrder, Operator, UnaryOperator};
+pub use callee::{Callee, FunctionReference};
 pub use child_count::ChildCount;
 pub use depth::Depth;
 pub use error::AstError;

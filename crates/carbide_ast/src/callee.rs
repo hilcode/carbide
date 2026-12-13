@@ -1,4 +1,4 @@
-use crate::builtin::Builtin;
+use crate::builtin::{CollectionOperation, Operator};
 use crate::name::FunctionName;
 
 /// What a call node calls.
@@ -6,5 +6,15 @@ use crate::name::FunctionName;
 pub enum Callee {
     /// A function that the module defines.
     Function(FunctionName),
-    Builtin(Builtin),
+    Operator(Operator),
+    Collection(CollectionOperation),
+}
+
+/// The function that `map` or `fold` calls. It is named in the source, not computed, so there is no function value.
+/// `O` is the kind of operator that the function may be: `map` takes unary ones and `fold` binary ones.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FunctionReference<O> {
+    /// A function that the module defines.
+    Defined(FunctionName),
+    Operator(O),
 }

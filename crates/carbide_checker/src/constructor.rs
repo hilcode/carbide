@@ -7,6 +7,11 @@ use smol_str::{format_smolstr, SmolStr};
 use std::sync::Arc;
 
 const QUALIFIER_SEPARATOR: &str = "::";
+const OPTION: &str = "Option";
+const SOME_VARIANT: &str = "Some";
+const NONE_VARIANT: &str = "None";
+pub(crate) const SOME: &str = "Option::Some";
+pub(crate) const NONE: &str = "Option::None";
 
 /// A way to build values of one type, with the types of the values it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,16 +21,59 @@ pub(crate) struct ResolvedConstructor {
     part_type_ids: Vec<TypeId>,
 }
 
+/// Which variant of the built-in `Option` the constructor names, if it names one.
+pub(crate) fn option_variant_index(constructor: &ConstructorName) -> Option<VariantIndex> {
+    let ConstructorName::Variant {
+        enum_name,
+        variant_name,
+    } = constructor
+    else {
+        return None;
+    };
+    if *enum_name != *OPTION {
+        None
+    } else if *variant_name == *SOME_VARIANT {
+        Some(VariantIndex::SOME)
+    } else if *variant_name == *NONE_VARIANT {
+        Some(VariantIndex::NONE)
+    } else {
+        None
+    }
+}
+
 impl ResolvedConstructor {
     /// Looks up a struct, new-type, or enum variant constructor.
     pub(crate) fn resolve(lookup: TypeLookup<'_>, constructor: &ConstructorName) -> Result<Self, CheckErrorKind> {
         match constructor {
             ConstructorName::Type(name) => Self::resolve_type(lookup, name),
+            // `Option` is not an enum a program can look up; only its two variants are constructors.
+            ConstructorName::Variant { enum_name, .. } if *enum_name == *OPTION => {
+                Err(CheckErrorKind::UnknownConstructor(format_smolstr!("{constructor}")))
+            }
             ConstructorName::Variant {
                 enum_name,
                 variant_name,
             } => Self::resolve_variant(lookup, enum_name, variant_name),
         }
+    }
+
+    /// Resolves a constructor written in a pattern that matches values of type `matched_type_id`. `Option::Some` and
+    /// `Option::None` belong to whichever `Option` type is matched, so they can only be resolved with that type.
+    pub(crate) fn resolve_in_pattern(
+        lookup: TypeLookup<'_>,
+        constructor: &ConstructorName,
+        matched_type_id: TypeId,
+    ) -> Result<Self, CheckErrorKind> {
+        let Some(variant_index) = option_variant_index(constructor) else {
+            return Self::resolve(lookup, constructor);
+        };
+        let TypeKind::Option(_) = &*lookup.kind_of(matched_type_id) else {
+            return Err(CheckErrorKind::NotAnOption(lookup.name_of(matched_type_id)));
+        };
+        Ok(Self::all_of_type(lookup, matched_type_id)
+            .into_iter()
+            .find(|candidate: &Self| candidate.is_variant(variant_index))
+            .expect("an option type has the constructors `Option::Some` and `Option::None`"))
     }
 
     /// Every way to build a value of `type_id`, in declaration order. Empty for types that patterns cannot take
@@ -48,7 +96,31 @@ impl ResolvedConstructor {
                 .indexed_variants()
                 .map(|(variant_index, variant)| Self::variant(type_id, definition, variant_index, variant))
                 .collect(),
+            TypeKind::Option(element_type_id) => [VariantIndex::NONE, VariantIndex::SOME]
+                .into_iter()
+                .map(|variant_index: VariantIndex| Self::option_variant(type_id, *element_type_id, variant_index))
+                .collect(),
             _ => Vec::new(),
+        }
+    }
+
+    fn is_variant(&self, expected_index: VariantIndex) -> bool {
+        matches!(self.constructor, PatternConstructor::Variant { variant_index, .. } if variant_index == expected_index)
+    }
+
+    fn option_variant(option_type_id: TypeId, element_type_id: TypeId, variant_index: VariantIndex) -> Self {
+        let (display_name, part_type_ids): (&str, Vec<TypeId>) = if variant_index == VariantIndex::NONE {
+            (NONE, Vec::new())
+        } else {
+            (SOME, vec![element_type_id])
+        };
+        Self {
+            constructor: PatternConstructor::Variant {
+                enum_type_id: option_type_id,
+                variant_index,
+            },
+            display_name: SmolStr::new(display_name),
+            part_type_ids,
         }
     }
 
@@ -119,7 +191,7 @@ mod tests {
     use crate::error::CheckErrorKind;
     use crate::test_support::{constructor, TypeFixture};
     use carbide_ast::PatternConstructor;
-    use carbide_types::TypeId;
+    use carbide_types::{TypeId, VariantIndex};
     use smol_str::SmolStr;
 
     fn resolve(fixture: &TypeFixture, text: &str) -> Result<ResolvedConstructor, CheckErrorKind> {
@@ -222,5 +294,64 @@ mod tests {
         for (text, expected) in rejections {
             assert_eq!(resolve(&fixture, text), Err(expected), "{text}");
         }
+    }
+
+    #[test]
+    fn test_option_constructors() {
+        let fixture: TypeFixture = fixture();
+        let option: TypeId = fixture.registry().get_or_register_option(TypeId::F64);
+        let constructors: Vec<ResolvedConstructor> = ResolvedConstructor::all_of_type(fixture.lookup(), option);
+        let summary: Vec<(String, usize)> = constructors
+            .iter()
+            .map(|constructor: &ResolvedConstructor| {
+                (
+                    constructor.display_name().to_string(),
+                    constructor.part_type_ids().len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("Option::None".to_owned(), 0), ("Option::Some".to_owned(), 1)]
+        );
+        assert_eq!(constructors[1].part_type_ids(), &[TypeId::F64]);
+        assert_eq!(
+            constructors[0].constructor(),
+            PatternConstructor::Variant {
+                enum_type_id: option,
+                variant_index: VariantIndex::NONE
+            }
+        );
+        assert_eq!(
+            constructors[1].constructor(),
+            PatternConstructor::Variant {
+                enum_type_id: option,
+                variant_index: VariantIndex::SOME
+            }
+        );
+    }
+
+    #[test]
+    fn test_option_constructors_in_patterns_belong_to_the_matched_type() {
+        let fixture: TypeFixture = fixture();
+        let option: TypeId = fixture.registry().get_or_register_option(TypeId::F64);
+        for (text, part_count) in [("Option::Some", 1), ("Option::None", 0)] {
+            let resolved: ResolvedConstructor =
+                ResolvedConstructor::resolve_in_pattern(fixture.lookup(), &constructor(text), option).unwrap();
+            assert_eq!(resolved.constructor().type_id(), option);
+            assert_eq!(resolved.display_name(), text);
+            assert_eq!(resolved.part_type_ids().len(), part_count);
+        }
+        assert_eq!(
+            ResolvedConstructor::resolve_in_pattern(fixture.lookup(), &constructor("Option::Some"), TypeId::F64),
+            Err(CheckErrorKind::NotAnOption(SmolStr::new("Float64")))
+        );
+        let point: TypeId = fixture.type_id("Point");
+        assert_eq!(
+            ResolvedConstructor::resolve_in_pattern(fixture.lookup(), &constructor("Point"), point)
+                .unwrap()
+                .display_name(),
+            "Point"
+        );
     }
 }

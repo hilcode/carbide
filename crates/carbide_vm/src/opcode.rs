@@ -1,4 +1,4 @@
-use carbide_ast::Builtin;
+use carbide_ast::{BinaryOperator, CollectionOperation, UnaryOperator};
 use carbide_types::{PrimitiveType, VariantIndex};
 
 /// One instruction. Every instruction fits in 64 bits.
@@ -16,9 +16,14 @@ pub enum OpCode {
     SetLocal(u32),
     /// Calls a function of the program, whose arguments are on top of the stack, and pushes its result.
     CallFunction(u32),
-    /// Pops the arguments of a built-in function and pushes its result. `operand` is the type of the first argument.
-    CallBuiltin {
-        builtin: Builtin,
+    /// Pops the operand of a unary operator and pushes its result. `operand` is the type of the operand.
+    CallUnary {
+        operator: UnaryOperator,
+        operand: PrimitiveType,
+    },
+    /// Pops the two operands of a binary operator and pushes its result. `operand` is the type of the first operand.
+    CallBinary {
+        operator: BinaryOperator,
         operand: PrimitiveType,
     },
     /// Pops a `Bool` and skips the given number of instructions if it is `false`.
@@ -38,6 +43,26 @@ pub enum OpCode {
     },
     /// Pops a struct or enum value and pushes one of its fields or payload values.
     GetField(u16),
+    /// Pops `argument_count` values and pushes the result of a built-in operation on collections.
+    CallCollection {
+        operation: CollectionOperation,
+        argument_count: u32,
+    },
+    /// Pops a list and pushes the list of the results of calling a function of the program on each element.
+    MapFunction(u32),
+    /// Pops a collection and an initial value, and pushes the result of calling a function of the program with the
+    /// accumulated value and each element, or each key and value of a map, in order.
+    FoldFunction(u32),
+    /// Like `MapFunction`, with an operator such as `sqrt`. `operand` is the type of the elements.
+    MapOperator {
+        operator: UnaryOperator,
+        operand: PrimitiveType,
+    },
+    /// Like `FoldFunction`, with an operator such as `+`. `operand` is the type of the initial value.
+    FoldOperator {
+        operator: BinaryOperator,
+        operand: PrimitiveType,
+    },
     /// Pops the result of the current function and returns it to the caller.
     Return,
     /// Marks code that the checker proves unreachable, such as the failure of the last arm of an exhaustive `match`.
@@ -47,15 +72,15 @@ pub enum OpCode {
 #[cfg(test)]
 mod tests {
     use super::OpCode;
-    use carbide_ast::Builtin;
+    use carbide_ast::BinaryOperator;
     use carbide_types::PrimitiveType;
     use std::mem::size_of;
 
     #[test]
     fn test_instructions_are_64_bits() {
         assert!(size_of::<OpCode>() <= 8);
-        let instruction: OpCode = OpCode::CallBuiltin {
-            builtin: Builtin::Add,
+        let instruction: OpCode = OpCode::CallBinary {
+            operator: BinaryOperator::Add,
             operand: PrimitiveType::F64,
         };
         assert_eq!(instruction, instruction);

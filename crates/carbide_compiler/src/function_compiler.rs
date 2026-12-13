@@ -1,11 +1,13 @@
 use crate::emitter::{CallSite, Emitter};
 use carbide_ast::{
-    Builtin, Callee, FunctionDefinition, LiteralValue, MatchPattern, NodeKind, NodeRef, PatternConstructor,
-    VariableName,
+    BinaryOperator, Callee, FunctionDefinition, FunctionName, FunctionReference, LiteralValue, MatchPattern, NodeKind,
+    NodeRef, Operator, PatternConstructor, UnaryOperator, VariableName,
 };
-use carbide_types::{PrimitiveType, TypeId};
+use carbide_types::{PrimitiveType, TypeId, TypeKind, TypeRegistry};
 use carbide_vm::{OpCode, Value};
+use imbl::{OrdMap, OrdSet, Vector};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The bytecode of one function, with what the program needs to know about it.
 pub(crate) struct CompiledFunction {
@@ -43,6 +45,7 @@ impl CompiledFunction {
 /// The parameters, the variables of `let`, and the variables of patterns all live in numbered local slots. The slots
 /// of a variable are free again once its scope ends.
 pub(crate) struct FunctionCompiler<'a> {
+    registry: &'a TypeRegistry,
     function_indexes: &'a HashMap<String, u32>,
     constants: &'a mut Vec<Value>,
     emitter: Emitter,
@@ -54,10 +57,12 @@ pub(crate) struct FunctionCompiler<'a> {
 impl<'a> FunctionCompiler<'a> {
     pub(crate) fn compile(
         function: &'a FunctionDefinition,
+        registry: &'a TypeRegistry,
         function_indexes: &'a HashMap<String, u32>,
         constants: &'a mut Vec<Value>,
     ) -> CompiledFunction {
         let mut compiler: Self = Self {
+            registry,
             function_indexes,
             constants,
             emitter: Emitter::new(),
@@ -139,6 +144,11 @@ impl<'a> FunctionCompiler<'a> {
                 self.emitter.emit(OpCode::GetField(*field_index), 1, 1);
             }
             NodeKind::Match { patterns } => self.compile_match(patterns, &children),
+            NodeKind::EmptyList => self.push_constant(Value::List(Vector::new())),
+            NodeKind::EmptyMap => self.push_constant(Value::Map(OrdMap::new())),
+            NodeKind::EmptySet => self.push_constant(Value::Set(OrdSet::new())),
+            NodeKind::Map { function } => self.compile_map(function, &children),
+            NodeKind::Fold { function } => self.compile_fold(function, &children),
         }
     }
 
@@ -149,8 +159,12 @@ impl<'a> FunctionCompiler<'a> {
     }
 
     fn compile_literal(&mut self, literal: &LiteralValue) {
+        self.push_constant(Self::constant_value(literal));
+    }
+
+    fn push_constant(&mut self, value: Value) {
         let constant_index: u32 = Self::slot(self.constants.len());
-        self.constants.push(Self::constant_value(literal));
+        self.constants.push(value);
         self.emitter.emit(OpCode::PushConstant(constant_index), 0, 1);
     }
 
@@ -203,32 +217,101 @@ impl<'a> FunctionCompiler<'a> {
         self.emitter.patch_jump(skip_alternative);
     }
 
+    fn function_index(&self, function_name: &FunctionName) -> u32 {
+        *self
+            .function_indexes
+            .get(function_name.as_str())
+            .unwrap_or_else(|| panic!("the checker resolves function '{function_name}'"))
+    }
+
     fn compile_call(&mut self, callee: &Callee, arguments: &[NodeRef<'_>]) {
         self.compile_children(arguments);
         match callee {
             Callee::Function(function_name) => {
-                let function_index: u32 = *self
-                    .function_indexes
-                    .get(function_name.as_str())
-                    .unwrap_or_else(|| panic!("the checker resolves function '{function_name}'"));
+                let function_index: u32 = self.function_index(function_name);
                 self.emitter.emit_call(function_index, arguments.len());
             }
-            Callee::Builtin(builtin) => {
-                let operand: PrimitiveType = Self::operand_type(*builtin, arguments[0]);
-                let instruction: OpCode = OpCode::CallBuiltin {
-                    builtin: *builtin,
-                    operand,
+            Callee::Collection(operation) => {
+                let instruction: OpCode = OpCode::CallCollection {
+                    operation: *operation,
+                    argument_count: u32::try_from(arguments.len())
+                        .expect("an operation has at most `u32::MAX` arguments"),
                 };
                 self.emitter.emit(instruction, arguments.len(), 1);
+            }
+            Callee::Operator(Operator::Unary(operator)) => {
+                let instruction: OpCode = OpCode::CallUnary {
+                    operator: *operator,
+                    operand: Self::operand_type(operator.name(), arguments[0]),
+                };
+                self.emitter.emit(instruction, 1, 1);
+            }
+            Callee::Operator(Operator::Binary(operator)) => {
+                let instruction: OpCode = OpCode::CallBinary {
+                    operator: *operator,
+                    operand: Self::operand_type(operator.name(), arguments[0]),
+                };
+                self.emitter.emit(instruction, 2, 1);
             }
         }
     }
 
-    /// The type of the first argument of a built-in function, which determines what the function does.
-    fn operand_type(builtin: Builtin, first_argument: NodeRef<'_>) -> PrimitiveType {
-        let type_id: TypeId = first_argument.type_id();
+    /// Children: the list.
+    fn compile_map(&mut self, function: &FunctionReference<UnaryOperator>, children: &[NodeRef<'_>]) {
+        self.compile_children(children);
+        match function {
+            FunctionReference::Defined(function_name) => {
+                let function_index: u32 = self.function_index(function_name);
+                self.emitter
+                    .emit_calls(OpCode::MapFunction(function_index), function_index, 1);
+            }
+            FunctionReference::Operator(operator) => {
+                let list_kind: Arc<TypeKind> = self.kind_of(children[0]);
+                let TypeKind::List(element_type_id) = &*list_kind else {
+                    panic!("the checker only maps over lists");
+                };
+                let instruction: OpCode = OpCode::MapOperator {
+                    operator: *operator,
+                    operand: Self::primitive(operator.name(), *element_type_id),
+                };
+                self.emitter.emit(instruction, 1, 1);
+            }
+        }
+    }
+
+    /// Children: the initial value, then the collection.
+    fn compile_fold(&mut self, function: &FunctionReference<BinaryOperator>, children: &[NodeRef<'_>]) {
+        self.compile_children(children);
+        match function {
+            FunctionReference::Defined(function_name) => {
+                let function_index: u32 = self.function_index(function_name);
+                self.emitter
+                    .emit_calls(OpCode::FoldFunction(function_index), function_index, 2);
+            }
+            FunctionReference::Operator(operator) => {
+                let instruction: OpCode = OpCode::FoldOperator {
+                    operator: *operator,
+                    operand: Self::operand_type(operator.name(), children[0]),
+                };
+                self.emitter.emit(instruction, 2, 1);
+            }
+        }
+    }
+
+    fn kind_of(&self, node: NodeRef<'_>) -> Arc<TypeKind> {
+        self.registry
+            .get_kind(node.type_id())
+            .expect("the types of a checked body are registered")
+    }
+
+    fn primitive(operator_name: &str, type_id: TypeId) -> PrimitiveType {
         PrimitiveType::from_type_id(type_id)
-            .unwrap_or_else(|| panic!("the checker only accepts primitive arguments for `{builtin}`"))
+            .unwrap_or_else(|| panic!("the checker only accepts primitive arguments for `{operator_name}`"))
+    }
+
+    /// The type of the first argument of an operator, which determines what the operator does.
+    fn operand_type(operator_name: &str, first_argument: NodeRef<'_>) -> PrimitiveType {
+        Self::primitive(operator_name, first_argument.type_id())
     }
 
     /// Children: the scrutinee, then one body per pattern.

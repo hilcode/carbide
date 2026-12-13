@@ -17,10 +17,11 @@ pub enum Keyword {
     Let,
     If,
     Match,
+    Empty,
 }
 
 impl Keyword {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::NewType,
         Self::Struct,
         Self::Enum,
@@ -28,6 +29,7 @@ impl Keyword {
         Self::Let,
         Self::If,
         Self::Match,
+        Self::Empty,
     ];
 
     #[must_use]
@@ -40,6 +42,7 @@ impl Keyword {
             Self::Let => "let",
             Self::If => "if",
             Self::Match => "match",
+            Self::Empty => "empty",
         }
     }
 }
@@ -92,6 +95,11 @@ impl Symbol {
         // Both parts were checked to be well-formed segments when this symbol was made.
         let (qualifier, name): (&str, &str) = self.0.split_once(QUALIFIER_SEPARATOR)?;
         Some((Self(SmolStr::new(qualifier)), Self(SmolStr::new(name))))
+    }
+
+    /// Whether this symbol is written exactly as `text`.
+    pub(crate) fn is_written_as(&self, text: &str) -> bool {
+        self.0 == text
     }
 
     /// Turns this word into a name of another kind.

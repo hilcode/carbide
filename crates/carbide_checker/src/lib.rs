@@ -6,6 +6,7 @@
 mod builtin;
 mod call_graph;
 mod checker;
+mod collection_builtin;
 mod constructor;
 pub mod error;
 mod exhaustiveness;

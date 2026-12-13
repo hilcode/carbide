@@ -171,7 +171,7 @@ impl AstBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builtin::Builtin;
+    use crate::builtin::{BinaryOperator, Operator, UnaryOperator};
     use crate::kind::NodeKind;
     use crate::literal::LiteralValue;
 
@@ -179,8 +179,8 @@ mod tests {
         NodeSpec::literal(LiteralValue::F64(value))
     }
 
-    fn call(builtin: Builtin) -> NodeSpec {
-        NodeSpec::builtin_call(builtin, TypeId::F64)
+    fn operator(operator: impl Into<Operator>) -> NodeSpec {
+        NodeSpec::operator_call(operator.into(), TypeId::F64)
     }
 
     fn literal_kind(value: f64) -> NodeKind {
@@ -190,7 +190,10 @@ mod tests {
     /// `(2.0 + 3.0)`
     fn sum() -> AstBuffer {
         let mut builder: AstBuilder = AstBuilder::new();
-        builder.push(leaf(2.0)).push(leaf(3.0)).push(call(Builtin::Add));
+        builder
+            .push(leaf(2.0))
+            .push(leaf(3.0))
+            .push(operator(BinaryOperator::Add));
         builder.finish().unwrap()
     }
 
@@ -200,9 +203,9 @@ mod tests {
         builder
             .push(leaf(2.0))
             .push(leaf(3.0))
-            .push(call(Builtin::Add))
+            .push(operator(BinaryOperator::Add))
             .push(leaf(4.0))
-            .push(call(Builtin::Multiply));
+            .push(operator(BinaryOperator::Multiply));
         builder.finish().unwrap()
     }
 
@@ -217,7 +220,7 @@ mod tests {
         let mut builder: AstBuilder = AstBuilder::new();
         builder.push(leaf(1.0));
         for _ in 1..levels {
-            builder.push(call(Builtin::SquareRoot));
+            builder.push(operator(UnaryOperator::SquareRoot));
         }
         builder.finish()
     }
@@ -258,7 +261,7 @@ mod tests {
         assert_eq!(AstBuilder::new().finish(), Err(AstError::EmptyAstBuffer));
 
         let mut builder: AstBuilder = AstBuilder::new();
-        builder.push(leaf(1.0)).push(call(Builtin::Add));
+        builder.push(leaf(1.0)).push(operator(BinaryOperator::Add));
         assert_eq!(
             builder.finish(),
             Err(AstError::MissingChildren {
@@ -292,7 +295,7 @@ mod tests {
             .push(leaf(1.0))
             .push(leaf(2.0))
             .push(leaf(3.0))
-            .push(call(Builtin::Add));
+            .push(operator(BinaryOperator::Add));
         assert_eq!(
             builder.finish(),
             Err(AstError::UnattachedSubtree {

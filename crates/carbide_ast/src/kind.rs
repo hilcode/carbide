@@ -1,4 +1,5 @@
-use crate::callee::Callee;
+use crate::builtin::{BinaryOperator, UnaryOperator};
+use crate::callee::{Callee, FunctionReference};
 use crate::literal::LiteralValue;
 use crate::name::VariableName;
 use crate::pattern::MatchPattern;
@@ -32,6 +33,18 @@ pub enum NodeKind {
     /// Children: the wrapped value.
     ConstructNewType {
         new_type_id: TypeId,
+    },
+    /// The empty list, map, or set. The node's type says which.
+    EmptyList,
+    EmptyMap,
+    EmptySet,
+    /// `(map function list)`. The child is the list. `function` is resolved statically, so there is no function value.
+    Map {
+        function: FunctionReference<UnaryOperator>,
+    },
+    /// `(fold function initial collection)`. The children are the initial value and the collection.
+    Fold {
+        function: FunctionReference<BinaryOperator>,
     },
     /// Children: the instance, which has a struct type.
     FieldAccess {

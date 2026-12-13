@@ -1,10 +1,12 @@
 use crate::arithmetic::Arithmetic;
+use crate::collection::Collections;
 use crate::error::VmError;
 use crate::opcode::OpCode;
 use crate::program::{FunctionEntry, Program};
 use crate::value::Value;
-use carbide_ast::Builtin;
-use carbide_types::PrimitiveType;
+
+use imbl::Vector;
+use smallvec::SmallVec;
 use std::sync::Arc;
 
 /// One active function call.
@@ -63,18 +65,35 @@ impl CarbideVm {
         loop {
             let instruction: OpCode = program.instructions()[instruction_pointer];
             instruction_pointer += 1;
-            if let Some(result) = self.step(program, instruction, &mut instruction_pointer)? {
+            if let Some(result) = self.step(program, instruction, &mut instruction_pointer, 0)? {
                 return Ok(result);
             }
         }
     }
 
-    /// Executes one instruction. Returns the result of the program once its entry function returns.
+    /// Calls a function of `program` whose arguments are on top of the stack, from within an instruction that
+    /// repeats such calls, and returns its result. Everything the function leaves on the stack is removed again.
+    fn call_nested(&mut self, program: &Program, callee: &FunctionEntry) -> Result<Value, VmError> {
+        let calls_below: usize = self.frames.len();
+        // The callee returns by leaving the frame that it was entered with, so there is no address to return to.
+        let mut instruction_pointer: usize = self.enter(callee, 0);
+        loop {
+            let instruction: OpCode = program.instructions()[instruction_pointer];
+            instruction_pointer += 1;
+            if let Some(result) = self.step(program, instruction, &mut instruction_pointer, calls_below)? {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// Executes one instruction. Returns the result of the call that started with `calls_below` active calls once it
+    /// returns, which for the entry function is the result of the program.
     fn step(
         &mut self,
         program: &Program,
         instruction: OpCode,
         instruction_pointer: &mut usize,
+        calls_below: usize,
     ) -> Result<Option<Value>, VmError> {
         match instruction {
             OpCode::PushConstant(index) => self.stack.push(program.constants()[index as usize].clone()),
@@ -84,7 +103,17 @@ impl CarbideVm {
                 let callee: &FunctionEntry = &program.functions()[index as usize];
                 *instruction_pointer = self.enter(callee, *instruction_pointer);
             }
-            OpCode::CallBuiltin { builtin, operand } => self.call_builtin(builtin, operand)?,
+            OpCode::CallUnary { operator, operand } => {
+                let argument: Value = self.pop();
+                let result: Value = Arithmetic::apply_unary(operator, operand, &argument)?;
+                self.stack.push(result);
+            }
+            OpCode::CallBinary { operator, operand } => {
+                let right: Value = self.pop();
+                let left: Value = self.pop();
+                let result: Value = Arithmetic::apply_binary(operator, operand, &left, &right)?;
+                self.stack.push(result);
+            }
             OpCode::BranchIfFalse(offset) => {
                 if !self.pop().expect_bool() {
                     *instruction_pointer += offset as usize;
@@ -111,7 +140,35 @@ impl CarbideVm {
                 let instance: Value = self.pop();
                 self.stack.push(instance.fields()[usize::from(index)].clone());
             }
-            OpCode::Return => return Ok(self.leave(instruction_pointer)),
+            OpCode::CallCollection {
+                operation,
+                argument_count,
+            } => {
+                let first: usize = self.stack.len() - argument_count as usize;
+                let arguments: SmallVec<[Value; 3]> = self.stack.drain(first..).collect();
+                self.stack.push(Collections::apply(operation, arguments));
+            }
+            OpCode::MapFunction(index) => self.map_list(|vm: &mut Self, element: Value| {
+                vm.stack.push(element);
+                vm.call_nested(program, &program.functions()[index as usize])
+            })?,
+            OpCode::FoldFunction(index) => {
+                let callee: &FunctionEntry = &program.functions()[index as usize];
+                self.fold_collection(|vm: &mut Self, accumulator: Value, parts: &[Value]| {
+                    vm.stack.push(accumulator);
+                    vm.stack.extend(parts.iter().cloned());
+                    vm.call_nested(program, callee)
+                })?;
+            }
+            OpCode::MapOperator { operator, operand } => {
+                self.map_list(|_: &mut Self, element: Value| Arithmetic::apply_unary(operator, operand, &element))?
+            }
+            OpCode::FoldOperator { operator, operand } => {
+                self.fold_collection(|_: &mut Self, accumulator: Value, parts: &[Value]| {
+                    Arithmetic::apply_binary(operator, operand, &accumulator, &parts[0])
+                })?;
+            }
+            OpCode::Return => return Ok(self.leave(instruction_pointer, calls_below)),
             OpCode::Unreachable => panic!("reached code that the checker proves unreachable"),
         }
         Ok(None)
@@ -131,12 +188,12 @@ impl CarbideVm {
     }
 
     /// Ends the current call, replacing its locals and temporaries by its result. Returns that result if the call
-    /// was the last one.
-    fn leave(&mut self, instruction_pointer: &mut usize) -> Option<Value> {
+    /// was the one that started with `calls_below` active calls, and so has nobody to continue in.
+    fn leave(&mut self, instruction_pointer: &mut usize, calls_below: usize) -> Option<Value> {
         let result: Value = self.pop();
         let frame: CallFrame = self.frames.pop().expect("a returning function has a call frame");
         self.stack.truncate(frame.locals_base);
-        if self.frames.is_empty() {
+        if self.frames.len() == calls_below {
             return Some(result);
         }
         self.stack.push(result);
@@ -162,19 +219,49 @@ impl CarbideVm {
         self.stack[position] = value;
     }
 
-    fn call_builtin(&mut self, builtin: Builtin, operand: PrimitiveType) -> Result<(), VmError> {
-        let result: Value = match builtin {
-            Builtin::Not | Builtin::SquareRoot => {
-                let argument: Value = self.pop();
-                Arithmetic::apply_unary(builtin, operand, &argument)?
-            }
-            _ => {
-                let right: Value = self.pop();
-                let left: Value = self.pop();
-                Arithmetic::apply_binary(builtin, operand, &left, &right)?
-            }
+    /// Pops a list and pushes the list of what `transform` makes of each of its elements.
+    fn map_list(
+        &mut self,
+        mut transform: impl FnMut(&mut Self, Value) -> Result<Value, VmError>,
+    ) -> Result<(), VmError> {
+        let Value::List(elements) = self.pop() else {
+            panic!("`map` expects a list");
         };
-        self.stack.push(result);
+        let mut transformed: Vector<Value> = Vector::new();
+        for element in elements {
+            transformed.push_back(transform(self, element)?);
+        }
+        self.stack.push(Value::List(transformed));
+        Ok(())
+    }
+
+    /// Pops a collection and an initial value, and pushes what `combine` makes of the accumulated value and the parts
+    /// of each element in turn: the element of a list or set, or the key and value of a map.
+    fn fold_collection(
+        &mut self,
+        mut combine: impl FnMut(&mut Self, Value, &[Value]) -> Result<Value, VmError>,
+    ) -> Result<(), VmError> {
+        let collection: Value = self.pop();
+        let mut accumulator: Value = self.pop();
+        match collection {
+            Value::List(elements) => {
+                for element in elements {
+                    accumulator = combine(self, accumulator, &[element])?;
+                }
+            }
+            Value::Set(elements) => {
+                for element in elements {
+                    accumulator = combine(self, accumulator, &[element.into_value()])?;
+                }
+            }
+            Value::Map(entries) => {
+                for (key, value) in entries {
+                    accumulator = combine(self, accumulator, &[key.into_value(), value])?;
+                }
+            }
+            other => panic!("`fold` expects a list, set, or map, found {other:?}"),
+        }
+        self.stack.push(accumulator);
         Ok(())
     }
 
@@ -194,9 +281,10 @@ mod tests {
     use super::CarbideVm;
     use crate::error::VmError;
     use crate::opcode::OpCode;
+    use crate::ordered_value::OrderedValue;
     use crate::program::{FunctionEntry, Program};
     use crate::value::Value;
-    use carbide_ast::Builtin;
+    use carbide_ast::{BinaryOperator, CollectionOperation, UnaryOperator};
     use carbide_types::{PrimitiveType, VariantIndex};
 
     /// A program of one function without parameters.
@@ -222,12 +310,12 @@ mod tests {
     }
 
     #[test]
-    fn test_builtin_calls_with_one_and_two_arguments() {
+    fn test_operator_calls_with_one_and_two_arguments() {
         let negate: Program = single_function(
             vec![
                 OpCode::PushConstant(0),
-                OpCode::CallBuiltin {
-                    builtin: Builtin::Not,
+                OpCode::CallUnary {
+                    operator: UnaryOperator::Not,
                     operand: PrimitiveType::Bool,
                 },
                 OpCode::Return,
@@ -241,8 +329,8 @@ mod tests {
             vec![
                 OpCode::PushConstant(0),
                 OpCode::PushConstant(1),
-                OpCode::CallBuiltin {
-                    builtin: Builtin::Subtract,
+                OpCode::CallBinary {
+                    operator: BinaryOperator::Subtract,
                     operand: PrimitiveType::I64,
                 },
                 OpCode::Return,
@@ -260,8 +348,8 @@ mod tests {
             vec![
                 OpCode::PushConstant(0),
                 OpCode::PushConstant(1),
-                OpCode::CallBuiltin {
-                    builtin: Builtin::Divide,
+                OpCode::CallBinary {
+                    operator: BinaryOperator::Divide,
                     operand: PrimitiveType::I64,
                 },
                 OpCode::Return,
@@ -391,8 +479,8 @@ mod tests {
             OpCode::Return,
             OpCode::GetLocal(0),
             OpCode::GetLocal(0),
-            OpCode::CallBuiltin {
-                builtin: Builtin::Add,
+            OpCode::CallBinary {
+                operator: BinaryOperator::Add,
                 operand: PrimitiveType::I64,
             },
             OpCode::Return,
@@ -410,8 +498,8 @@ mod tests {
             OpCode::Return,
             OpCode::GetLocal(0),
             OpCode::GetLocal(0),
-            OpCode::CallBuiltin {
-                builtin: Builtin::Add,
+            OpCode::CallBinary {
+                operator: BinaryOperator::Add,
                 operand: PrimitiveType::I64,
             },
             OpCode::Return,
@@ -434,8 +522,8 @@ mod tests {
         let failing: Program = single_function(
             vec![
                 OpCode::PushConstant(0),
-                OpCode::CallBuiltin {
-                    builtin: Builtin::SquareRoot,
+                OpCode::CallUnary {
+                    operator: UnaryOperator::SquareRoot,
                     operand: PrimitiveType::F64,
                 },
                 OpCode::Return,
@@ -456,5 +544,253 @@ mod tests {
     #[should_panic(expected = "proves unreachable")]
     fn test_unreachable_panics() {
         let _ = run(&single_function(vec![OpCode::Unreachable], vec![], 0, 0));
+    }
+
+    fn ints(numbers: &[i64]) -> Value {
+        Value::List(numbers.iter().copied().map(Value::Int).collect())
+    }
+
+    #[test]
+    fn test_make_list_with_zero_one_and_many_values() {
+        for numbers in [vec![], vec![7], vec![1, 2, 3]] {
+            let mut instructions: Vec<OpCode> = (0..numbers.len())
+                .map(|index: usize| OpCode::PushConstant(u32::try_from(index).unwrap()))
+                .collect();
+            instructions.push(OpCode::CallCollection {
+                operation: CollectionOperation::List,
+                argument_count: u32::try_from(numbers.len()).unwrap(),
+            });
+            instructions.push(OpCode::Return);
+            let constants: Vec<Value> = numbers.iter().copied().map(Value::Int).collect();
+            let program: Program = single_function(instructions, constants, 0, numbers.len().max(1));
+            assert_eq!(run(&program), Ok(ints(&numbers)));
+        }
+    }
+
+    #[test]
+    fn test_call_collection_pops_its_arguments() {
+        let program: Program = single_function(
+            vec![
+                OpCode::PushConstant(0),
+                OpCode::PushConstant(1),
+                OpCode::CallCollection {
+                    operation: CollectionOperation::Append,
+                    argument_count: 2,
+                },
+                OpCode::Return,
+            ],
+            vec![ints(&[1]), Value::Int(2)],
+            0,
+            2,
+        );
+        assert_eq!(run(&program), Ok(ints(&[1, 2])));
+    }
+
+    /// A program whose entry function applies `instruction` to the list `[3, 4]` after pushing `initial`, if any, and
+    /// whose second function is `callee`.
+    fn loop_program(initial: Option<Value>, instruction: OpCode, callee: Vec<OpCode>, parameters: u32) -> Program {
+        let mut constants: Vec<Value> = vec![ints(&[3, 4])];
+        let mut instructions: Vec<OpCode> = Vec::new();
+        if let Some(initial) = initial {
+            constants.push(initial);
+            instructions.push(OpCode::PushConstant(1));
+        }
+        instructions.extend([OpCode::PushConstant(0), instruction, OpCode::Return]);
+        let callee_start: u32 = u32::try_from(instructions.len()).unwrap();
+        instructions.extend(callee);
+        let functions: Vec<FunctionEntry> = vec![
+            FunctionEntry::new(0, 0, 0),
+            FunctionEntry::new(callee_start, parameters, parameters),
+        ];
+        Program::new(instructions, constants, functions, 0, 4, 2)
+    }
+
+    #[test]
+    fn test_map_function_calls_the_function_on_each_element() {
+        let program: Program = loop_program(
+            None,
+            OpCode::MapFunction(1),
+            vec![
+                OpCode::GetLocal(0),
+                OpCode::GetLocal(0),
+                OpCode::CallBinary {
+                    operator: BinaryOperator::Multiply,
+                    operand: PrimitiveType::I64,
+                },
+                OpCode::Return,
+            ],
+            1,
+        );
+        assert_eq!(run(&program), Ok(ints(&[9, 16])));
+    }
+
+    #[test]
+    fn test_fold_function_passes_the_accumulator_and_each_element() {
+        let program: Program = loop_program(
+            Some(Value::Int(1)),
+            OpCode::FoldFunction(1),
+            vec![
+                OpCode::GetLocal(0),
+                OpCode::GetLocal(1),
+                OpCode::CallBinary {
+                    operator: BinaryOperator::Subtract,
+                    operand: PrimitiveType::I64,
+                },
+                OpCode::Return,
+            ],
+            2,
+        );
+        // ((1 - 3) - 4)
+        assert_eq!(run(&program), Ok(Value::Int(-6)));
+    }
+
+    #[test]
+    fn test_operators_over_lists() {
+        let negate: Program = single_function(
+            vec![
+                OpCode::PushConstant(0),
+                OpCode::MapOperator {
+                    operator: UnaryOperator::Not,
+                    operand: PrimitiveType::Bool,
+                },
+                OpCode::Return,
+            ],
+            vec![Value::List(
+                vec![Value::Bool(true), Value::Bool(false)].into_iter().collect(),
+            )],
+            0,
+            1,
+        );
+        assert_eq!(
+            run(&negate),
+            Ok(Value::List(
+                vec![Value::Bool(false), Value::Bool(true)].into_iter().collect()
+            ))
+        );
+        let sum: Program = loop_program(
+            Some(Value::Int(10)),
+            OpCode::FoldOperator {
+                operator: BinaryOperator::Add,
+                operand: PrimitiveType::I64,
+            },
+            Vec::new(),
+            0,
+        );
+        assert_eq!(run(&sum), Ok(Value::Int(17)));
+    }
+
+    #[test]
+    fn test_fold_over_sets_and_maps() {
+        let set: Value = Value::Set(
+            [5, 6]
+                .into_iter()
+                .map(|number: i64| OrderedValue::new(Value::Int(number)))
+                .collect(),
+        );
+        let program: Program = single_function(
+            vec![
+                OpCode::PushConstant(0),
+                OpCode::PushConstant(1),
+                OpCode::FoldOperator {
+                    operator: BinaryOperator::Add,
+                    operand: PrimitiveType::I64,
+                },
+                OpCode::Return,
+            ],
+            vec![Value::Int(1), set],
+            0,
+            2,
+        );
+        assert_eq!(run(&program), Ok(Value::Int(12)));
+        // A function of three parameters adds a map's keys and values to the accumulator.
+        let entries: Value = Value::Map(
+            [(1, 10), (2, 20)]
+                .into_iter()
+                .map(|(key, value): (i64, i64)| (OrderedValue::new(Value::Int(key)), Value::Int(value)))
+                .collect(),
+        );
+        let add: [OpCode; 6] = [
+            OpCode::GetLocal(0),
+            OpCode::GetLocal(1),
+            OpCode::GetLocal(2),
+            OpCode::CallBinary {
+                operator: BinaryOperator::Add,
+                operand: PrimitiveType::I64,
+            },
+            OpCode::CallBinary {
+                operator: BinaryOperator::Add,
+                operand: PrimitiveType::I64,
+            },
+            OpCode::Return,
+        ];
+        let mut instructions: Vec<OpCode> = vec![
+            OpCode::PushConstant(0),
+            OpCode::PushConstant(1),
+            OpCode::FoldFunction(1),
+            OpCode::Return,
+        ];
+        instructions.extend(add);
+        let functions: Vec<FunctionEntry> = vec![FunctionEntry::new(0, 0, 0), FunctionEntry::new(4, 3, 3)];
+        let program: Program = Program::new(instructions, vec![Value::Int(100), entries], functions, 0, 5, 2);
+        assert_eq!(run(&program), Ok(Value::Int(133)));
+    }
+
+    #[test]
+    fn test_an_error_inside_a_loop_stops_the_program_and_the_vm_runs_again() {
+        let divide: Vec<OpCode> = vec![
+            OpCode::PushConstant(1),
+            OpCode::GetLocal(0),
+            OpCode::CallBinary {
+                operator: BinaryOperator::Divide,
+                operand: PrimitiveType::I64,
+            },
+            OpCode::Return,
+        ];
+        let mut failing: Program = loop_program(None, OpCode::MapFunction(1), divide, 1);
+        failing = Program::new(
+            failing.instructions().to_vec(),
+            vec![ints(&[1, 0]), Value::Int(5)],
+            failing.functions().to_vec(),
+            0,
+            4,
+            2,
+        );
+        let mut vm: CarbideVm = CarbideVm::new();
+        assert_eq!(vm.execute(&failing), Err(VmError::DivideByZero));
+        let succeeding: Program =
+            single_function(vec![OpCode::PushConstant(0), OpCode::Return], vec![Value::Int(1)], 0, 1);
+        assert_eq!(vm.execute(&succeeding), Ok(Value::Int(1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "`map` expects a list")]
+    fn test_map_of_something_that_is_not_a_list_panics() {
+        let program: Program = single_function(
+            vec![OpCode::PushConstant(0), OpCode::MapFunction(0), OpCode::Return],
+            vec![Value::Unit],
+            0,
+            1,
+        );
+        let _ = run(&program);
+    }
+
+    #[test]
+    #[should_panic(expected = "`fold` expects a list, set, or map")]
+    fn test_fold_of_something_that_is_not_a_collection_panics() {
+        let program: Program = single_function(
+            vec![
+                OpCode::PushConstant(0),
+                OpCode::PushConstant(0),
+                OpCode::FoldOperator {
+                    operator: BinaryOperator::Add,
+                    operand: PrimitiveType::I64,
+                },
+                OpCode::Return,
+            ],
+            vec![Value::Unit],
+            0,
+            2,
+        );
+        let _ = run(&program);
     }
 }

@@ -63,9 +63,14 @@ impl Emitter {
 
     /// Appends a call, whose `argument_count` arguments are on the stack.
     pub(crate) fn emit_call(&mut self, callee_index: u32, argument_count: usize) {
-        self.call_sites
-            .push(CallSite::new(callee_index, self.depth - argument_count));
-        self.emit(OpCode::CallFunction(callee_index), argument_count, 1);
+        self.emit_calls(OpCode::CallFunction(callee_index), callee_index, argument_count);
+    }
+
+    /// Appends an instruction that pops `popped` values, calls the function `callee_index` any number of times with
+    /// arguments of its own, and pushes one result. The callee's arguments start where the popped values did.
+    pub(crate) fn emit_calls(&mut self, instruction: OpCode, callee_index: u32, popped: usize) {
+        self.call_sites.push(CallSite::new(callee_index, self.depth - popped));
+        self.emit(instruction, popped, 1);
     }
 
     /// Makes the jump at `position` land on the next instruction to be emitted.
@@ -123,6 +128,19 @@ mod tests {
         assert_eq!(call_sites.len(), 1);
         assert_eq!(call_sites[0].callee_index(), 4);
         assert_eq!(call_sites[0].stack_depth_below_arguments(), 1);
+    }
+
+    #[test]
+    fn test_repeated_calls_start_where_the_popped_values_did() {
+        let mut emitter: Emitter = emitter();
+        emitter.emit(OpCode::PushConstant(0), 0, 1);
+        emitter.emit(OpCode::PushConstant(1), 0, 1);
+        emitter.emit(OpCode::PushConstant(2), 0, 1);
+        emitter.emit_calls(OpCode::FoldFunction(7), 7, 2);
+        assert_eq!(emitter.depth(), 2);
+        let (instructions, _, call_sites): (Vec<OpCode>, usize, Vec<CallSite>) = emitter.into_parts();
+        assert_eq!(instructions[3], OpCode::FoldFunction(7));
+        assert_eq!(call_sites, vec![CallSite::new(7, 1)]);
     }
 
     #[test]

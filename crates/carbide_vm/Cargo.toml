@@ -8,6 +8,8 @@ license.workspace = true
 carbide_types = { path = "../carbide_types" }
 carbide_ast = { path = "../carbide_ast" }
 smol_str.workspace = true
+imbl.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

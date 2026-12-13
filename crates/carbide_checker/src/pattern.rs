@@ -89,8 +89,9 @@ impl<'context> PatternChecker<'context> {
         fields: &[Pattern],
         matched_type_id: TypeId,
     ) -> Result<MatchPattern, CheckError> {
-        let resolved: ResolvedConstructor = ResolvedConstructor::resolve(self.lookup, constructor.item())
-            .map_err(|kind: CheckErrorKind| CheckError::new(kind, constructor.span()))?;
+        let resolved: ResolvedConstructor =
+            ResolvedConstructor::resolve_in_pattern(self.lookup, constructor.item(), matched_type_id)
+                .map_err(|kind: CheckErrorKind| CheckError::new(kind, constructor.span()))?;
         let constructed_type_id: TypeId = resolved.constructor().type_id();
         if constructed_type_id != matched_type_id {
             let kind: CheckErrorKind = self.lookup.mismatch(matched_type_id, constructed_type_id);

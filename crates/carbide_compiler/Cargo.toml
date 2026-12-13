@@ -8,6 +8,7 @@ license.workspace = true
 carbide_types = { path = "../carbide_types" }
 carbide_ast = { path = "../carbide_ast" }
 carbide_vm = { path = "../carbide_vm" }
+imbl.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -76,7 +76,7 @@ impl Display for Span {
 }
 
 /// A piece of syntax together with the source text it came from.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spanned<Item> {
     item: Item,
     span: Span,

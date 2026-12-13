@@ -1,6 +1,6 @@
 use crate::error::VmError;
 use crate::value::Value;
-use carbide_ast::Builtin;
+use carbide_ast::{BinaryOperator, UnaryOperator};
 use carbide_types::PrimitiveType;
 use std::cmp::Ordering;
 
@@ -32,34 +32,39 @@ pub(crate) struct Arithmetic;
 
 impl Arithmetic {
     /// Applies a built-in function of one argument. `operand` is the type of the argument.
-    pub(crate) fn apply_unary(builtin: Builtin, operand: PrimitiveType, value: &Value) -> Result<Value, VmError> {
-        match builtin {
-            Builtin::Not => Ok(Value::Bool(!value.expect_bool())),
-            Builtin::SquareRoot => Self::square_root(operand, value),
-            other => panic!("`{other}` does not take one argument"),
+    pub(crate) fn apply_unary(
+        operator: UnaryOperator,
+        operand: PrimitiveType,
+        value: &Value,
+    ) -> Result<Value, VmError> {
+        match operator {
+            UnaryOperator::Not => Ok(Value::Bool(!value.expect_bool())),
+            UnaryOperator::SquareRoot => Self::square_root(operand, value),
         }
     }
 
     /// Applies a built-in function of two arguments. `operand` is the type of the first argument.
     pub(crate) fn apply_binary(
-        builtin: Builtin,
+        operator: BinaryOperator,
         operand: PrimitiveType,
         left: &Value,
         right: &Value,
     ) -> Result<Value, VmError> {
-        match builtin {
-            Builtin::Add | Builtin::Subtract | Builtin::Multiply | Builtin::Divide | Builtin::Remainder => {
-                Self::arithmetic(builtin, operand, left, right)
-            }
-            Builtin::LessThan | Builtin::LessThanOrEqual | Builtin::GreaterThan | Builtin::GreaterThanOrEqual => {
-                Ok(Value::Bool(Self::compare(builtin, left, right)))
-            }
-            Builtin::Equal => Ok(Value::Bool(left == right)),
-            Builtin::NotEqual => Ok(Value::Bool(left != right)),
-            Builtin::And => Ok(Value::Bool(left.expect_bool() & right.expect_bool())),
-            Builtin::Or => Ok(Value::Bool(left.expect_bool() | right.expect_bool())),
-            Builtin::Xor => Ok(Value::Bool(left.expect_bool() ^ right.expect_bool())),
-            other => panic!("`{other}` does not take two arguments"),
+        match operator {
+            BinaryOperator::Add
+            | BinaryOperator::Subtract
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Remainder => Self::arithmetic(operator, operand, left, right),
+            BinaryOperator::LessThan
+            | BinaryOperator::LessThanOrEqual
+            | BinaryOperator::GreaterThan
+            | BinaryOperator::GreaterThanOrEqual => Ok(Value::Bool(Self::compare(operator, left, right))),
+            BinaryOperator::Equal => Ok(Value::Bool(left == right)),
+            BinaryOperator::NotEqual => Ok(Value::Bool(left != right)),
+            BinaryOperator::And => Ok(Value::Bool(left.expect_bool() & right.expect_bool())),
+            BinaryOperator::Or => Ok(Value::Bool(left.expect_bool() | right.expect_bool())),
+            BinaryOperator::Xor => Ok(Value::Bool(left.expect_bool() ^ right.expect_bool())),
         }
     }
 
@@ -76,39 +81,46 @@ impl Arithmetic {
         }))
     }
 
-    fn arithmetic(builtin: Builtin, operand: PrimitiveType, left: &Value, right: &Value) -> Result<Value, VmError> {
+    fn arithmetic(
+        operator: BinaryOperator,
+        operand: PrimitiveType,
+        left: &Value,
+        right: &Value,
+    ) -> Result<Value, VmError> {
         match (left, right) {
             (Value::Int(left), Value::Int(right)) => {
-                let result: i64 = Self::integer_operation(builtin, *left, *right)?;
+                let result: i64 = Self::integer_operation(operator, *left, *right)?;
                 Self::fit_signed(operand, result).map(Value::Int)
             }
             (Value::UInt(left), Value::UInt(right)) => {
-                let result: u64 = Self::integer_operation(builtin, *left, *right)?;
+                let result: u64 = Self::integer_operation(operator, *left, *right)?;
                 Self::fit_unsigned(operand, result).map(Value::UInt)
             }
             (Value::Int128(left), Value::Int128(right)) => {
-                Self::integer_operation(builtin, *left, *right).map(Value::Int128)
+                Self::integer_operation(operator, *left, *right).map(Value::Int128)
             }
             (Value::UInt128(left), Value::UInt128(right)) => {
-                Self::integer_operation(builtin, *left, *right).map(Value::UInt128)
+                Self::integer_operation(operator, *left, *right).map(Value::UInt128)
             }
             (Value::Float(left), Value::Float(right)) => {
-                Ok(Value::Float(Self::float_operation(builtin, operand, *left, *right)))
+                Ok(Value::Float(Self::float_operation(operator, operand, *left, *right)))
             }
-            other => panic!("`{builtin}` does not apply to {other:?}"),
+            other => panic!("`{operator}` does not apply to {other:?}"),
         }
     }
 
     /// Computes in the widest type of the same signedness; the caller then checks that the result fits.
-    fn integer_operation<T: CheckedInteger>(builtin: Builtin, left: T, right: T) -> Result<T, VmError> {
-        let result: Option<T> = match builtin {
-            Builtin::Add => left.checked_add(right),
-            Builtin::Subtract => left.checked_sub(right),
-            Builtin::Multiply => left.checked_mul(right),
-            Builtin::Divide | Builtin::Remainder if right == T::default() => return Err(VmError::DivideByZero),
-            Builtin::Divide => left.checked_div(right),
+    fn integer_operation<T: CheckedInteger>(operator: BinaryOperator, left: T, right: T) -> Result<T, VmError> {
+        let result: Option<T> = match operator {
+            BinaryOperator::Add => left.checked_add(right),
+            BinaryOperator::Subtract => left.checked_sub(right),
+            BinaryOperator::Multiply => left.checked_mul(right),
+            BinaryOperator::Divide | BinaryOperator::Remainder if right == T::default() => {
+                return Err(VmError::DivideByZero)
+            }
+            BinaryOperator::Divide => left.checked_div(right),
             // The only failure left is `MIN % -1`, whose mathematical result is 0, as it is for the narrower widths.
-            Builtin::Remainder => Some(left.checked_rem(right).unwrap_or_default()),
+            BinaryOperator::Remainder => Some(left.checked_rem(right).unwrap_or_default()),
             other => panic!("`{other}` is not an arithmetic function"),
         };
         result.ok_or(VmError::IntegerOverflow)
@@ -143,15 +155,15 @@ impl Arithmetic {
     }
 
     /// Floats follow IEEE 754: dividing by zero or overflowing gives an infinity or `NaN`, not an error.
-    fn float_operation(builtin: Builtin, operand: PrimitiveType, left: f64, right: f64) -> f64 {
+    fn float_operation(operator: BinaryOperator, operand: PrimitiveType, left: f64, right: f64) -> f64 {
         if operand == PrimitiveType::F32 {
             let (left, right): (f32, f32) = (left as f32, right as f32);
-            return f64::from(Self::float_result(builtin, left, right));
+            return f64::from(Self::float_result(operator, left, right));
         }
-        Self::float_result(builtin, left, right)
+        Self::float_result(operator, left, right)
     }
 
-    fn float_result<T>(builtin: Builtin, left: T, right: T) -> T
+    fn float_result<T>(operator: BinaryOperator, left: T, right: T) -> T
     where
         T: std::ops::Add<Output = T>
             + std::ops::Sub<Output = T>
@@ -159,17 +171,17 @@ impl Arithmetic {
             + std::ops::Div<Output = T>
             + std::ops::Rem<Output = T>,
     {
-        match builtin {
-            Builtin::Add => left + right,
-            Builtin::Subtract => left - right,
-            Builtin::Multiply => left * right,
-            Builtin::Divide => left / right,
-            Builtin::Remainder => left % right,
+        match operator {
+            BinaryOperator::Add => left + right,
+            BinaryOperator::Subtract => left - right,
+            BinaryOperator::Multiply => left * right,
+            BinaryOperator::Divide => left / right,
+            BinaryOperator::Remainder => left % right,
             other => panic!("`{other}` is not an arithmetic function"),
         }
     }
 
-    fn compare(builtin: Builtin, left: &Value, right: &Value) -> bool {
+    fn compare(operator: BinaryOperator, left: &Value, right: &Value) -> bool {
         let ordering: Option<Ordering> = match (left, right) {
             (Value::Int(left), Value::Int(right)) => left.partial_cmp(right),
             (Value::UInt(left), Value::UInt(right)) => left.partial_cmp(right),
@@ -177,13 +189,13 @@ impl Arithmetic {
             (Value::UInt128(left), Value::UInt128(right)) => left.partial_cmp(right),
             (Value::Float(left), Value::Float(right)) => left.partial_cmp(right),
             (Value::Char(left), Value::Char(right)) => left.partial_cmp(right),
-            other => panic!("`{builtin}` does not apply to {other:?}"),
+            other => panic!("`{operator}` does not apply to {other:?}"),
         };
-        match builtin {
-            Builtin::LessThan => ordering == Some(Ordering::Less),
-            Builtin::LessThanOrEqual => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
-            Builtin::GreaterThan => ordering == Some(Ordering::Greater),
-            Builtin::GreaterThanOrEqual => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
+        match operator {
+            BinaryOperator::LessThan => ordering == Some(Ordering::Less),
+            BinaryOperator::LessThanOrEqual => matches!(ordering, Some(Ordering::Less | Ordering::Equal)),
+            BinaryOperator::GreaterThan => ordering == Some(Ordering::Greater),
+            BinaryOperator::GreaterThanOrEqual => matches!(ordering, Some(Ordering::Greater | Ordering::Equal)),
             other => panic!("`{other}` is not a comparison"),
         }
     }
@@ -194,34 +206,34 @@ mod tests {
     use super::Arithmetic;
     use crate::error::VmError;
     use crate::value::Value;
-    use carbide_ast::Builtin;
+    use carbide_ast::{BinaryOperator, UnaryOperator};
     use carbide_types::PrimitiveType;
 
-    fn binary(builtin: Builtin, operand: PrimitiveType, left: Value, right: Value) -> Result<Value, VmError> {
-        Arithmetic::apply_binary(builtin, operand, &left, &right)
+    fn binary(operator: BinaryOperator, operand: PrimitiveType, left: Value, right: Value) -> Result<Value, VmError> {
+        Arithmetic::apply_binary(operator, operand, &left, &right)
     }
 
     #[test]
     fn test_signed_arithmetic() {
         let operand: PrimitiveType = PrimitiveType::I32;
         assert_eq!(
-            binary(Builtin::Add, operand, Value::Int(2), Value::Int(3)),
+            binary(BinaryOperator::Add, operand, Value::Int(2), Value::Int(3)),
             Ok(Value::Int(5))
         );
         assert_eq!(
-            binary(Builtin::Subtract, operand, Value::Int(2), Value::Int(3)),
+            binary(BinaryOperator::Subtract, operand, Value::Int(2), Value::Int(3)),
             Ok(Value::Int(-1))
         );
         assert_eq!(
-            binary(Builtin::Multiply, operand, Value::Int(-4), Value::Int(3)),
+            binary(BinaryOperator::Multiply, operand, Value::Int(-4), Value::Int(3)),
             Ok(Value::Int(-12))
         );
         assert_eq!(
-            binary(Builtin::Divide, operand, Value::Int(-7), Value::Int(2)),
+            binary(BinaryOperator::Divide, operand, Value::Int(-7), Value::Int(2)),
             Ok(Value::Int(-3))
         );
         assert_eq!(
-            binary(Builtin::Remainder, operand, Value::Int(-7), Value::Int(2)),
+            binary(BinaryOperator::Remainder, operand, Value::Int(-7), Value::Int(2)),
             Ok(Value::Int(-1))
         );
     }
@@ -236,26 +248,36 @@ mod tests {
         ];
         for (operand, maximum) in cases {
             assert_eq!(
-                binary(Builtin::Add, operand, Value::Int(maximum), Value::Int(0)),
+                binary(BinaryOperator::Add, operand, Value::Int(maximum), Value::Int(0)),
                 Ok(Value::Int(maximum))
             );
             assert_eq!(
-                binary(Builtin::Add, operand, Value::Int(maximum), Value::Int(1)),
+                binary(BinaryOperator::Add, operand, Value::Int(maximum), Value::Int(1)),
                 Err(VmError::IntegerOverflow),
                 "{operand:?}"
             );
         }
         assert_eq!(
-            binary(Builtin::Subtract, PrimitiveType::I8, Value::Int(-128), Value::Int(1)),
-            Err(VmError::IntegerOverflow)
-        );
-        assert_eq!(
-            binary(Builtin::Divide, PrimitiveType::I8, Value::Int(-128), Value::Int(-1)),
+            binary(
+                BinaryOperator::Subtract,
+                PrimitiveType::I8,
+                Value::Int(-128),
+                Value::Int(1)
+            ),
             Err(VmError::IntegerOverflow)
         );
         assert_eq!(
             binary(
-                Builtin::Divide,
+                BinaryOperator::Divide,
+                PrimitiveType::I8,
+                Value::Int(-128),
+                Value::Int(-1)
+            ),
+            Err(VmError::IntegerOverflow)
+        );
+        assert_eq!(
+            binary(
+                BinaryOperator::Divide,
                 PrimitiveType::I64,
                 Value::Int(i64::MIN),
                 Value::Int(-1)
@@ -280,7 +302,7 @@ mod tests {
                 Value::Int(0)
             };
             assert_eq!(
-                binary(Builtin::Remainder, operand, minimum, minus_one),
+                binary(BinaryOperator::Remainder, operand, minimum, minus_one),
                 Ok(expected),
                 "{operand:?}"
             );
@@ -297,30 +319,30 @@ mod tests {
         ];
         for (operand, maximum) in cases {
             assert_eq!(
-                binary(Builtin::Add, operand, Value::UInt(maximum), Value::UInt(0)),
+                binary(BinaryOperator::Add, operand, Value::UInt(maximum), Value::UInt(0)),
                 Ok(Value::UInt(maximum))
             );
             assert_eq!(
-                binary(Builtin::Add, operand, Value::UInt(maximum), Value::UInt(1)),
+                binary(BinaryOperator::Add, operand, Value::UInt(maximum), Value::UInt(1)),
                 Err(VmError::IntegerOverflow),
                 "{operand:?}"
             );
         }
         let operand: PrimitiveType = PrimitiveType::U8;
         assert_eq!(
-            binary(Builtin::Subtract, operand, Value::UInt(0), Value::UInt(1)),
+            binary(BinaryOperator::Subtract, operand, Value::UInt(0), Value::UInt(1)),
             Err(VmError::IntegerOverflow)
         );
         assert_eq!(
-            binary(Builtin::Multiply, operand, Value::UInt(16), Value::UInt(16)),
+            binary(BinaryOperator::Multiply, operand, Value::UInt(16), Value::UInt(16)),
             Err(VmError::IntegerOverflow)
         );
         assert_eq!(
-            binary(Builtin::Divide, operand, Value::UInt(7), Value::UInt(2)),
+            binary(BinaryOperator::Divide, operand, Value::UInt(7), Value::UInt(2)),
             Ok(Value::UInt(3))
         );
         assert_eq!(
-            binary(Builtin::Remainder, operand, Value::UInt(7), Value::UInt(2)),
+            binary(BinaryOperator::Remainder, operand, Value::UInt(7), Value::UInt(2)),
             Ok(Value::UInt(1))
         );
     }
@@ -328,12 +350,17 @@ mod tests {
     #[test]
     fn test_128_bit_arithmetic_and_overflow() {
         assert_eq!(
-            binary(Builtin::Add, PrimitiveType::I128, Value::Int128(1), Value::Int128(2)),
+            binary(
+                BinaryOperator::Add,
+                PrimitiveType::I128,
+                Value::Int128(1),
+                Value::Int128(2)
+            ),
             Ok(Value::Int128(3))
         );
         assert_eq!(
             binary(
-                Builtin::Add,
+                BinaryOperator::Add,
                 PrimitiveType::I128,
                 Value::Int128(i128::MAX),
                 Value::Int128(1)
@@ -342,7 +369,7 @@ mod tests {
         );
         assert_eq!(
             binary(
-                Builtin::Multiply,
+                BinaryOperator::Multiply,
                 PrimitiveType::U128,
                 Value::UInt128(3),
                 Value::UInt128(4)
@@ -351,7 +378,7 @@ mod tests {
         );
         assert_eq!(
             binary(
-                Builtin::Subtract,
+                BinaryOperator::Subtract,
                 PrimitiveType::U128,
                 Value::UInt128(0),
                 Value::UInt128(1)
@@ -362,21 +389,21 @@ mod tests {
 
     #[test]
     fn test_division_and_remainder_by_zero() {
-        for builtin in [Builtin::Divide, Builtin::Remainder] {
+        for operator in [BinaryOperator::Divide, BinaryOperator::Remainder] {
             assert_eq!(
-                binary(builtin, PrimitiveType::I32, Value::Int(1), Value::Int(0)),
+                binary(operator, PrimitiveType::I32, Value::Int(1), Value::Int(0)),
                 Err(VmError::DivideByZero)
             );
             assert_eq!(
-                binary(builtin, PrimitiveType::U8, Value::UInt(1), Value::UInt(0)),
+                binary(operator, PrimitiveType::U8, Value::UInt(1), Value::UInt(0)),
                 Err(VmError::DivideByZero)
             );
             assert_eq!(
-                binary(builtin, PrimitiveType::I128, Value::Int128(1), Value::Int128(0)),
+                binary(operator, PrimitiveType::I128, Value::Int128(1), Value::Int128(0)),
                 Err(VmError::DivideByZero)
             );
             assert_eq!(
-                binary(builtin, PrimitiveType::U128, Value::UInt128(1), Value::UInt128(0)),
+                binary(operator, PrimitiveType::U128, Value::UInt128(1), Value::UInt128(0)),
                 Err(VmError::DivideByZero)
             );
         }
@@ -386,27 +413,27 @@ mod tests {
     fn test_float_arithmetic_follows_ieee_754() {
         let operand: PrimitiveType = PrimitiveType::F64;
         assert_eq!(
-            binary(Builtin::Add, operand, Value::Float(1.5), Value::Float(2.0)),
+            binary(BinaryOperator::Add, operand, Value::Float(1.5), Value::Float(2.0)),
             Ok(Value::Float(3.5))
         );
         assert_eq!(
-            binary(Builtin::Subtract, operand, Value::Float(1.5), Value::Float(2.0)),
+            binary(BinaryOperator::Subtract, operand, Value::Float(1.5), Value::Float(2.0)),
             Ok(Value::Float(-0.5))
         );
         assert_eq!(
-            binary(Builtin::Multiply, operand, Value::Float(1.5), Value::Float(2.0)),
+            binary(BinaryOperator::Multiply, operand, Value::Float(1.5), Value::Float(2.0)),
             Ok(Value::Float(3.0))
         );
         assert_eq!(
-            binary(Builtin::Divide, operand, Value::Float(1.0), Value::Float(0.0)),
+            binary(BinaryOperator::Divide, operand, Value::Float(1.0), Value::Float(0.0)),
             Ok(Value::Float(f64::INFINITY))
         );
         assert_eq!(
-            binary(Builtin::Remainder, operand, Value::Float(5.5), Value::Float(2.0)),
+            binary(BinaryOperator::Remainder, operand, Value::Float(5.5), Value::Float(2.0)),
             Ok(Value::Float(1.5))
         );
         let zero_over_zero: Result<Value, VmError> =
-            binary(Builtin::Divide, operand, Value::Float(0.0), Value::Float(0.0));
+            binary(BinaryOperator::Divide, operand, Value::Float(0.0), Value::Float(0.0));
         assert!(matches!(zero_over_zero, Ok(Value::Float(number)) if number.is_nan()));
     }
 
@@ -414,14 +441,14 @@ mod tests {
     fn test_float32_arithmetic_rounds_to_32_bits() {
         let tenth: f64 = f64::from(0.1f32);
         let sum: Result<Value, VmError> = binary(
-            Builtin::Add,
+            BinaryOperator::Add,
             PrimitiveType::F32,
             Value::Float(tenth),
             Value::Float(tenth),
         );
         assert_eq!(sum, Ok(Value::Float(f64::from(0.1f32 + 0.1f32))));
         let overflowed: Result<Value, VmError> = binary(
-            Builtin::Multiply,
+            BinaryOperator::Multiply,
             PrimitiveType::F32,
             Value::Float(f64::from(f32::MAX)),
             Value::Float(2.0),
@@ -432,7 +459,7 @@ mod tests {
     #[test]
     fn test_square_root() {
         let root = |operand: PrimitiveType, number: f64| {
-            Arithmetic::apply_unary(Builtin::SquareRoot, operand, &Value::Float(number))
+            Arithmetic::apply_unary(UnaryOperator::SquareRoot, operand, &Value::Float(number))
         };
         assert_eq!(root(PrimitiveType::F64, 0.0), Ok(Value::Float(0.0)));
         assert_eq!(root(PrimitiveType::F64, 16.0), Ok(Value::Float(4.0)));
@@ -456,46 +483,51 @@ mod tests {
             (Value::Char('a'), Value::Char('b')),
         ];
         for (smaller, larger) in cases {
-            let ask = |builtin: Builtin, left: &Value, right: &Value| {
-                Arithmetic::apply_binary(builtin, PrimitiveType::I32, left, right) == Ok(Value::Bool(true))
+            let ask = |operator: BinaryOperator, left: &Value, right: &Value| {
+                Arithmetic::apply_binary(operator, PrimitiveType::I32, left, right) == Ok(Value::Bool(true))
             };
-            assert!(ask(Builtin::LessThan, &smaller, &larger));
-            assert!(!ask(Builtin::LessThan, &larger, &smaller));
-            assert!(!ask(Builtin::LessThan, &smaller, &smaller));
-            assert!(ask(Builtin::LessThanOrEqual, &smaller, &smaller));
-            assert!(!ask(Builtin::LessThanOrEqual, &larger, &smaller));
-            assert!(ask(Builtin::GreaterThan, &larger, &smaller));
-            assert!(!ask(Builtin::GreaterThan, &smaller, &smaller));
-            assert!(ask(Builtin::GreaterThanOrEqual, &smaller, &smaller));
-            assert!(!ask(Builtin::GreaterThanOrEqual, &smaller, &larger));
+            assert!(ask(BinaryOperator::LessThan, &smaller, &larger));
+            assert!(!ask(BinaryOperator::LessThan, &larger, &smaller));
+            assert!(!ask(BinaryOperator::LessThan, &smaller, &smaller));
+            assert!(ask(BinaryOperator::LessThanOrEqual, &smaller, &smaller));
+            assert!(!ask(BinaryOperator::LessThanOrEqual, &larger, &smaller));
+            assert!(ask(BinaryOperator::GreaterThan, &larger, &smaller));
+            assert!(!ask(BinaryOperator::GreaterThan, &smaller, &smaller));
+            assert!(ask(BinaryOperator::GreaterThanOrEqual, &smaller, &smaller));
+            assert!(!ask(BinaryOperator::GreaterThanOrEqual, &smaller, &larger));
         }
     }
 
     #[test]
     fn test_comparisons_with_not_a_number_are_false() {
         let not_a_number: Value = Value::Float(f64::NAN);
-        for builtin in [
-            Builtin::LessThan,
-            Builtin::LessThanOrEqual,
-            Builtin::GreaterThan,
-            Builtin::GreaterThanOrEqual,
-            Builtin::Equal,
+        for operator in [
+            BinaryOperator::LessThan,
+            BinaryOperator::LessThanOrEqual,
+            BinaryOperator::GreaterThan,
+            BinaryOperator::GreaterThanOrEqual,
+            BinaryOperator::Equal,
         ] {
             assert_eq!(
-                Arithmetic::apply_binary(builtin, PrimitiveType::F64, &not_a_number, &not_a_number),
+                Arithmetic::apply_binary(operator, PrimitiveType::F64, &not_a_number, &not_a_number),
                 Ok(Value::Bool(false)),
-                "{builtin}"
+                "{operator}"
             );
         }
         assert_eq!(
-            Arithmetic::apply_binary(Builtin::NotEqual, PrimitiveType::F64, &not_a_number, &not_a_number),
+            Arithmetic::apply_binary(
+                BinaryOperator::NotEqual,
+                PrimitiveType::F64,
+                &not_a_number,
+                &not_a_number
+            ),
             Ok(Value::Bool(true))
         );
     }
 
     #[test]
     fn test_equality() {
-        let equal = |left: Value, right: Value| binary(Builtin::Equal, PrimitiveType::Unit, left, right);
+        let equal = |left: Value, right: Value| binary(BinaryOperator::Equal, PrimitiveType::Unit, left, right);
         assert_eq!(equal(Value::Unit, Value::Unit), Ok(Value::Bool(true)));
         assert_eq!(equal(Value::Int(1), Value::Int(1)), Ok(Value::Bool(true)));
         assert_eq!(
@@ -504,7 +536,7 @@ mod tests {
         );
         assert_eq!(
             binary(
-                Builtin::NotEqual,
+                BinaryOperator::NotEqual,
                 PrimitiveType::Char,
                 Value::Char('a'),
                 Value::Char('b')
@@ -517,61 +549,60 @@ mod tests {
     fn test_boolean_functions() {
         let truth_table: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
         for (left, right) in truth_table {
-            let apply = |builtin: Builtin| binary(builtin, PrimitiveType::Bool, Value::Bool(left), Value::Bool(right));
-            assert_eq!(apply(Builtin::And), Ok(Value::Bool(left && right)));
-            assert_eq!(apply(Builtin::Or), Ok(Value::Bool(left || right)));
-            assert_eq!(apply(Builtin::Xor), Ok(Value::Bool(left != right)));
+            let apply =
+                |operator: BinaryOperator| binary(operator, PrimitiveType::Bool, Value::Bool(left), Value::Bool(right));
+            assert_eq!(apply(BinaryOperator::And), Ok(Value::Bool(left && right)));
+            assert_eq!(apply(BinaryOperator::Or), Ok(Value::Bool(left || right)));
+            assert_eq!(apply(BinaryOperator::Xor), Ok(Value::Bool(left != right)));
         }
-        let not = |value: bool| Arithmetic::apply_unary(Builtin::Not, PrimitiveType::Bool, &Value::Bool(value));
+        let not = |value: bool| Arithmetic::apply_unary(UnaryOperator::Not, PrimitiveType::Bool, &Value::Bool(value));
         assert_eq!(not(true), Ok(Value::Bool(false)));
         assert_eq!(not(false), Ok(Value::Bool(true)));
     }
 
     #[test]
-    #[should_panic(expected = "does not take one argument")]
-    fn test_binary_builtin_as_unary_panics() {
-        let _ = Arithmetic::apply_unary(Builtin::Add, PrimitiveType::I32, &Value::Int(1));
-    }
-
-    #[test]
-    #[should_panic(expected = "does not take two arguments")]
-    fn test_unary_builtin_as_binary_panics() {
-        let _ = binary(Builtin::Not, PrimitiveType::Bool, Value::Bool(true), Value::Bool(true));
-    }
-
-    #[test]
     #[should_panic(expected = "`sqrt` takes a float")]
     fn test_square_root_of_other_value_panics() {
-        let _ = Arithmetic::apply_unary(Builtin::SquareRoot, PrimitiveType::F64, &Value::Int(1));
+        let _ = Arithmetic::apply_unary(UnaryOperator::SquareRoot, PrimitiveType::F64, &Value::Int(1));
     }
 
     #[test]
     #[should_panic(expected = "does not apply to")]
     fn test_arithmetic_on_mismatched_values_panics() {
-        let _ = binary(Builtin::Add, PrimitiveType::I32, Value::Int(1), Value::Bool(true));
+        let _ = binary(
+            BinaryOperator::Add,
+            PrimitiveType::I32,
+            Value::Int(1),
+            Value::Bool(true),
+        );
     }
 
     #[test]
     #[should_panic(expected = "does not apply to")]
     fn test_comparison_of_mismatched_values_panics() {
-        let _ = binary(Builtin::LessThan, PrimitiveType::I32, Value::Int(1), Value::Bool(true));
+        let _ = binary(
+            BinaryOperator::LessThan,
+            PrimitiveType::I32,
+            Value::Int(1),
+            Value::Bool(true),
+        );
     }
 
     #[test]
     #[should_panic(expected = "is not an arithmetic function")]
     fn test_integer_operation_of_a_comparison_panics() {
-        let _ = Arithmetic::integer_operation(Builtin::LessThan, 1i64, 2i64);
+        let _ = Arithmetic::integer_operation(BinaryOperator::LessThan, 1i64, 2i64);
     }
 
     #[test]
     #[should_panic(expected = "is not an arithmetic function")]
     fn test_float_operation_of_a_comparison_panics() {
-        let _ = Arithmetic::float_operation(Builtin::LessThan, PrimitiveType::F64, 1.0, 2.0);
+        let _ = Arithmetic::float_operation(BinaryOperator::LessThan, PrimitiveType::F64, 1.0, 2.0);
     }
 
     #[test]
     #[should_panic(expected = "is not a comparison")]
     fn test_comparing_with_an_arithmetic_function_panics() {
-        let _ = Arithmetic::compare(Builtin::Add, &Value::Int(1), &Value::Int(2));
+        let _ = Arithmetic::compare(BinaryOperator::Add, &Value::Int(1), &Value::Int(2));
     }
 }

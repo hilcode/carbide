@@ -1,7 +1,8 @@
 use crate::error::{CheckError, CheckErrorKind};
-use crate::type_lookup::TypeLookup;
+use crate::type_lookup::{TypeLookup, RESERVED_TYPE_NAMES};
 use carbide_parser::{
-    Definition, EnumDeclaration, NewTypeDeclaration, Span, Spanned, StructDeclaration, SyntaxTree, TypeReference,
+    Definition, EnumDeclaration, NewTypeDeclaration, Span, Spanned, StructDeclaration, SyntaxTree, TypeName,
+    TypeReference,
 };
 use carbide_types::{
     EnumDef, FieldDef, FieldName, NewTypeDef, StructDef, TypeError, TypeId, TypeRegistry, VariantDef, VariantName,
@@ -125,6 +126,9 @@ impl<'tree, 'registry> TypeDeclarations<'tree, 'registry> {
         let mut index_by_name: HashMap<SmolStr, usize> = HashMap::new();
         for (index, declaration) in declarations.iter().enumerate() {
             let (name, span): (SmolStr, Span) = declaration.name();
+            if RESERVED_TYPE_NAMES.contains(&name.as_str()) {
+                return Err(CheckError::new(CheckErrorKind::ReservedTypeName(name), span));
+            }
             if registry.find_type_id(&name).is_some() || index_by_name.insert(name.clone(), index).is_some() {
                 return Err(CheckError::new(CheckErrorKind::DuplicateType(name), span));
             }
@@ -185,8 +189,20 @@ impl<'tree, 'registry> TypeDeclarations<'tree, 'registry> {
     /// The type that `reference` names, registering the definition it refers to first if that is still
     /// pending. A reference to a definition that is being registered closes a cycle.
     fn resolve(&mut self, reference: &Spanned<TypeReference>) -> Result<TypeId, CheckError> {
-        let TypeReference::Named(name) = reference.item() else {
-            return Ok(TypeId::UNIT);
+        let name: &TypeName = match reference.item() {
+            TypeReference::Unit => return Ok(TypeId::UNIT),
+            TypeReference::Applied { constructor, arguments } => {
+                let mut argument_type_ids: Vec<TypeId> = Vec::new();
+                for argument in arguments {
+                    argument_type_ids.push(self.resolve(argument)?);
+                }
+                return TypeLookup::new(self.registry).resolve_applied(
+                    constructor,
+                    &argument_type_ids,
+                    reference.span(),
+                );
+            }
+            TypeReference::Named(name) => name,
         };
         let name: SmolStr = format_smolstr!("{name}");
         let Some(&index) = self.index_by_name.get(&name) else {
@@ -307,6 +323,16 @@ mod tests {
         assert_eq!(
             error_kind("(struct A (b B)) (struct B (c C)) (enum C (Back A))"),
             recursive("A")
+        );
+    }
+
+    #[test]
+    fn test_types_that_contain_themselves_through_collections_are_recursive_too() {
+        let recursive: CheckErrorKind = CheckErrorKind::RecursiveType(SmolStr::new("Node"));
+        assert_eq!(error_kind("(struct Node (children (List Node)))"), recursive);
+        assert_eq!(
+            error_kind("(enum Node (Leaf) (Inner (Map String (Option Node))))"),
+            recursive
         );
     }
 

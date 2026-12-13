@@ -1,8 +1,10 @@
+use crate::ordered_value::OrderedValue;
 use carbide_types::VariantIndex;
+use imbl::{OrdMap, OrdSet, Vector};
 use smol_str::SmolStr;
 use std::sync::Arc;
 
-/// A value on the operand stack.
+/// A value on the operand stack. An `Option` is an enum value whose variant 0 is `None` and variant 1 is `Some`.
 ///
 /// Integers of every width up to 64 bits share one variant per signedness; the instruction that operates on them
 /// knows the width. A `Float32` is stored widened to `f64`. New-types are stored as the value that they wrap.
@@ -23,9 +25,33 @@ pub enum Value {
         variant_index: VariantIndex,
         payload: Arc<[Value]>,
     },
+    /// A persistent sequence.
+    List(Vector<Value>),
+    /// A persistent map, ordered by key.
+    Map(OrdMap<OrderedValue, Value>),
+    /// A persistent set, ordered by element.
+    Set(OrdSet<OrderedValue>),
 }
 
 impl Value {
+    /// The value `None` of an `Option` type.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::Enum {
+            variant_index: VariantIndex::NONE,
+            payload: Arc::new([]),
+        }
+    }
+
+    /// The value `(Some value)` of an `Option` type.
+    #[must_use]
+    pub fn some(value: Self) -> Self {
+        Self::Enum {
+            variant_index: VariantIndex::SOME,
+            payload: Arc::new([value]),
+        }
+    }
+
     /// The fields of a struct, or the payload of an enum value.
     ///
     /// # Panics
@@ -84,6 +110,20 @@ mod tests {
         };
         assert_eq!(value.fields(), &[Value::Float(2.5)]);
         assert_eq!(value.variant_index(), VariantIndex::for_test(3));
+    }
+
+    #[test]
+    fn test_options() {
+        assert_eq!(
+            Value::none(),
+            Value::Enum {
+                variant_index: VariantIndex::NONE,
+                payload: Arc::new([])
+            }
+        );
+        assert_eq!(Value::some(Value::Int(3)).fields(), &[Value::Int(3)]);
+        assert_eq!(Value::some(Value::Int(3)).variant_index(), VariantIndex::SOME);
+        assert_eq!(Value::none().variant_index(), VariantIndex::NONE);
     }
 
     #[test]

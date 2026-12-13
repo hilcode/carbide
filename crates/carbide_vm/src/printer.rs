@@ -1,5 +1,7 @@
 use crate::value::Value;
-use carbide_types::{EnumDef, NewTypeDef, PrimitiveType, StructDef, TypeId, TypeKind, TypeRegistry, VariantDef};
+use carbide_types::{
+    EnumDef, NewTypeDef, PrimitiveType, StructDef, TypeId, TypeKind, TypeRegistry, VariantDef, VariantIndex,
+};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -28,6 +30,12 @@ impl ValuePrinter {
             TypeKind::NewType(definition) => Self::print_new_type(registry, definition, value),
             TypeKind::Struct(definition) => Self::print_struct(registry, definition, value),
             TypeKind::Enum(definition) => Self::print_enum(registry, definition, value),
+            TypeKind::List(element_type_id) => Self::print_list(registry, type_id, *element_type_id, value),
+            TypeKind::Map(key_type_id, value_type_id) => {
+                Self::print_map(registry, type_id, (*key_type_id, *value_type_id), value)
+            }
+            TypeKind::Set(element_type_id) => Self::print_set(registry, type_id, *element_type_id, value),
+            TypeKind::Option(element_type_id) => Self::print_option(registry, *element_type_id, value),
         }
     }
 
@@ -118,6 +126,85 @@ impl ValuePrinter {
         Self::print_constructor(registry, &constructor, variant.payload_types(), value.fields())
     }
 
+    fn type_name(registry: &TypeRegistry, type_id: TypeId) -> Result<String, PrintError> {
+        registry
+            .type_name(type_id)
+            .map(String::from)
+            .ok_or(PrintError::UnknownType(type_id))
+    }
+
+    /// `(empty Type)`, which is how a collection without elements is written.
+    fn print_empty(registry: &TypeRegistry, collection_type_id: TypeId) -> Result<String, PrintError> {
+        Ok(format!("(empty {})", Self::type_name(registry, collection_type_id)?))
+    }
+
+    fn print_list(
+        registry: &TypeRegistry,
+        list_type_id: TypeId,
+        element_type_id: TypeId,
+        value: &Value,
+    ) -> Result<String, PrintError> {
+        let Value::List(elements) = value else {
+            panic!("expected a list, found {value:?}");
+        };
+        if elements.is_empty() {
+            return Self::print_empty(registry, list_type_id);
+        }
+        let mut printed: String = "(list".to_owned();
+        for element in elements {
+            printed.push(' ');
+            printed.push_str(&Self::print(registry, element_type_id, element)?);
+        }
+        printed.push(')');
+        Ok(printed)
+    }
+
+    /// Maps and sets have no literal form, so they are written as the insertions that build them, in key order.
+    fn print_set(
+        registry: &TypeRegistry,
+        set_type_id: TypeId,
+        element_type_id: TypeId,
+        value: &Value,
+    ) -> Result<String, PrintError> {
+        let Value::Set(elements) = value else {
+            panic!("expected a set, found {value:?}");
+        };
+        let mut printed: String = Self::print_empty(registry, set_type_id)?;
+        for element in elements {
+            let element: String = Self::print(registry, element_type_id, element.value())?;
+            printed = format!("(insert {printed} {element})");
+        }
+        Ok(printed)
+    }
+
+    fn print_map(
+        registry: &TypeRegistry,
+        map_type_id: TypeId,
+        (key_type_id, value_type_id): (TypeId, TypeId),
+        value: &Value,
+    ) -> Result<String, PrintError> {
+        let Value::Map(entries) = value else {
+            panic!("expected a map, found {value:?}");
+        };
+        let mut printed: String = Self::print_empty(registry, map_type_id)?;
+        for (key, entry_value) in entries {
+            let key: String = Self::print(registry, key_type_id, key.value())?;
+            let entry_value: String = Self::print(registry, value_type_id, entry_value)?;
+            printed = format!("(insert {printed} {key} {entry_value})");
+        }
+        Ok(printed)
+    }
+
+    fn print_option(registry: &TypeRegistry, element_type_id: TypeId, value: &Value) -> Result<String, PrintError> {
+        if value.variant_index() == VariantIndex::NONE {
+            return Ok(format!(
+                "(Option::None {})",
+                Self::type_name(registry, element_type_id)?
+            ));
+        }
+        Self::print_constructor(registry, "Option::Some", &[element_type_id], value.fields())
+    }
+
     fn print_constructor(
         registry: &TypeRegistry,
         constructor: &str,
@@ -137,8 +224,10 @@ impl ValuePrinter {
 #[cfg(test)]
 mod tests {
     use super::{PrintError, ValuePrinter};
+    use crate::ordered_value::OrderedValue;
     use crate::value::Value;
     use carbide_types::{EnumDef, FieldDef, NewTypeDef, StructDef, TypeId, TypeRegistry, VariantDef};
+    use imbl::Vector;
     use smol_str::SmolStr;
 
     fn print(type_id: TypeId, value: &Value) -> String {
@@ -270,19 +359,170 @@ mod tests {
         );
     }
 
+    /// An identifier that a small registry does not know, because it comes from another registry.
+    fn unknown_type_id() -> TypeId {
+        let other_registry: TypeRegistry = TypeRegistry::new();
+        let mut unknown: TypeId = TypeId::UNIT;
+        for index in 0..32 {
+            unknown = other_registry
+                .register_struct(StructDef::new(SmolStr::new(format!("Other{index}")), Vec::new()))
+                .unwrap();
+        }
+        unknown
+    }
+
     #[test]
     fn test_unknown_types_are_errors() {
         let registry: TypeRegistry = TypeRegistry::new();
-        let other_registry: TypeRegistry = TypeRegistry::new();
-        let mut unknown: TypeId = TypeId::UNIT;
-        for index in 0..8 {
-            unknown = other_registry
-                .register_new_type(NewTypeDef::new(SmolStr::new(format!("Other{index}")), TypeId::I32))
-                .unwrap();
-        }
+        let unknown: TypeId = unknown_type_id();
         assert_eq!(
             ValuePrinter::print(&registry, unknown, &Value::Unit),
             Err(PrintError::UnknownType(unknown))
         );
+    }
+
+    fn ordered(value: Value) -> OrderedValue {
+        OrderedValue::new(value)
+    }
+
+    #[test]
+    fn test_lists_with_zero_one_and_many_elements() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let list: TypeId = registry.get_or_register_list(TypeId::I32);
+        let print_list = |elements: Vec<i64>| {
+            let value: Value = Value::List(elements.into_iter().map(Value::Int).collect());
+            ValuePrinter::print(&registry, list, &value).unwrap()
+        };
+        assert_eq!(print_list(vec![]), "(empty (List Int32))");
+        assert_eq!(print_list(vec![1]), "(list 1i32)");
+        assert_eq!(print_list(vec![1, -2, 3]), "(list 1i32 -2i32 3i32)");
+    }
+
+    #[test]
+    fn test_nested_lists_print_the_empty_list_with_its_type() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let inner: TypeId = registry.get_or_register_list(TypeId::STRING);
+        let outer: TypeId = registry.get_or_register_list(inner);
+        let value: Value = Value::List(
+            vec![
+                Value::List(Vector::new()),
+                Value::List(vec![string("a")].into_iter().collect()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(
+            ValuePrinter::print(&registry, outer, &value).unwrap(),
+            "(list (empty (List String)) (list \"a\"))"
+        );
+    }
+
+    #[test]
+    fn test_sets_print_as_the_insertions_that_build_them() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let set: TypeId = registry.get_or_register_set(TypeId::CHAR);
+        let print_set = |elements: Vec<char>| {
+            let value: Value = Value::Set(
+                elements
+                    .into_iter()
+                    .map(|element: char| ordered(Value::Char(element)))
+                    .collect(),
+            );
+            ValuePrinter::print(&registry, set, &value).unwrap()
+        };
+        assert_eq!(print_set(vec![]), "(empty (Set Char))");
+        assert_eq!(print_set(vec!['a']), "(insert (empty (Set Char)) 'a')");
+        assert_eq!(
+            print_set(vec!['b', 'a']),
+            "(insert (insert (empty (Set Char)) 'a') 'b')"
+        );
+    }
+
+    #[test]
+    fn test_maps_print_as_the_insertions_that_build_them() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let map: TypeId = registry.get_or_register_map(TypeId::STRING, TypeId::F64);
+        let print_map = |entries: Vec<(&str, f64)>| {
+            let value: Value = Value::Map(
+                entries
+                    .into_iter()
+                    .map(|(key, number): (&str, f64)| (ordered(string(key)), Value::Float(number)))
+                    .collect(),
+            );
+            ValuePrinter::print(&registry, map, &value).unwrap()
+        };
+        assert_eq!(print_map(vec![]), "(empty (Map String Float64))");
+        assert_eq!(
+            print_map(vec![("a", 1.0)]),
+            "(insert (empty (Map String Float64)) \"a\" 1.0f64)"
+        );
+        assert_eq!(
+            print_map(vec![("b", 2.0), ("a", 1.0)]),
+            "(insert (insert (empty (Map String Float64)) \"a\" 1.0f64) \"b\" 2.0f64)"
+        );
+    }
+
+    #[test]
+    fn test_options() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let option: TypeId = registry.get_or_register_option(TypeId::F64);
+        assert_eq!(
+            ValuePrinter::print(&registry, option, &Value::none()).unwrap(),
+            "(Option::None Float64)"
+        );
+        assert_eq!(
+            ValuePrinter::print(&registry, option, &Value::some(Value::Float(1.5))).unwrap(),
+            "(Option::Some 1.5f64)"
+        );
+        let nested: TypeId = registry.get_or_register_option(option);
+        assert_eq!(
+            ValuePrinter::print(&registry, nested, &Value::some(Value::none())).unwrap(),
+            "(Option::Some (Option::None Float64))"
+        );
+    }
+
+    #[test]
+    fn test_collection_elements_of_unknown_types_are_errors() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let unknown: TypeId = unknown_type_id();
+        let list: TypeId = registry.get_or_register_list(unknown);
+        let value: Value = Value::List(vec![Value::Int(1)].into_iter().collect());
+        assert_eq!(
+            ValuePrinter::print(&registry, list, &value),
+            Err(PrintError::UnknownType(unknown))
+        );
+        assert_eq!(
+            ValuePrinter::print(&registry, list, &Value::List(Vector::new())),
+            Err(PrintError::UnknownType(list))
+        );
+        let option: TypeId = registry.get_or_register_option(unknown);
+        assert_eq!(
+            ValuePrinter::print(&registry, option, &Value::none()),
+            Err(PrintError::UnknownType(unknown))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "expected a list")]
+    fn test_printing_a_value_that_is_not_a_list_as_a_list_panics() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let list: TypeId = registry.get_or_register_list(TypeId::I32);
+        let _ = ValuePrinter::print(&registry, list, &Value::Unit);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected a set")]
+    fn test_printing_a_value_that_is_not_a_set_as_a_set_panics() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let set: TypeId = registry.get_or_register_set(TypeId::I32);
+        let _ = ValuePrinter::print(&registry, set, &Value::Unit);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected a map")]
+    fn test_printing_a_value_that_is_not_a_map_as_a_map_panics() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let map: TypeId = registry.get_or_register_map(TypeId::I32, TypeId::I32);
+        let _ = ValuePrinter::print(&registry, map, &Value::Unit);
     }
 }

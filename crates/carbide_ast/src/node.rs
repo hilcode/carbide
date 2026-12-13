@@ -1,5 +1,5 @@
-use crate::builtin::Builtin;
-use crate::callee::Callee;
+use crate::builtin::{BinaryOperator, CollectionOperation, Operator, UnaryOperator};
+use crate::callee::{Callee, FunctionReference};
 use crate::child_count::ChildCount;
 use crate::kind::NodeKind;
 use crate::literal::LiteralValue;
@@ -36,16 +36,27 @@ impl NodeSpec {
         }
     }
 
-    /// A call of a builtin, which has as many children as the builtin has arguments. Whether the
-    /// children have the types that the builtin accepts is for the type checker to decide.
+    /// A call of an operator, which has as many children as the operator has operands. Whether the children
+    /// have the types that the operator accepts is for the type checker to decide.
     #[must_use]
-    pub fn builtin_call(builtin: Builtin, return_type_id: TypeId) -> Self {
+    pub fn operator_call(operator: Operator, return_type_id: TypeId) -> Self {
         Self {
             type_id: return_type_id,
             kind: NodeKind::Call {
-                callee: Callee::Builtin(builtin),
+                callee: Callee::Operator(operator),
             },
-            child_count: builtin.arity(),
+            child_count: operator.arity(),
+        }
+    }
+
+    #[must_use]
+    pub fn collection_call(operation: CollectionOperation, return_type_id: TypeId, argument_count: ChildCount) -> Self {
+        Self {
+            type_id: return_type_id,
+            kind: NodeKind::Call {
+                callee: Callee::Collection(operation),
+            },
+            child_count: argument_count,
         }
     }
 
@@ -116,6 +127,50 @@ impl NodeSpec {
             type_id: new_type_id,
             kind: NodeKind::ConstructNewType { new_type_id },
             child_count: ChildCount::ONE,
+        }
+    }
+
+    /// The empty list, map, or set of the given type.
+    #[must_use]
+    pub fn empty_list(list_type_id: TypeId) -> Self {
+        Self::leaf(NodeKind::EmptyList, list_type_id)
+    }
+
+    #[must_use]
+    pub fn empty_map(map_type_id: TypeId) -> Self {
+        Self::leaf(NodeKind::EmptyMap, map_type_id)
+    }
+
+    #[must_use]
+    pub fn empty_set(set_type_id: TypeId) -> Self {
+        Self::leaf(NodeKind::EmptySet, set_type_id)
+    }
+
+    fn leaf(kind: NodeKind, type_id: TypeId) -> Self {
+        Self {
+            type_id,
+            kind,
+            child_count: ChildCount::NONE,
+        }
+    }
+
+    /// A `map`, whose one child is the list. Its type is the list type of the results.
+    #[must_use]
+    pub fn map(function: FunctionReference<UnaryOperator>, result_list_type_id: TypeId) -> Self {
+        Self {
+            type_id: result_list_type_id,
+            kind: NodeKind::Map { function },
+            child_count: ChildCount::ONE,
+        }
+    }
+
+    /// A `fold`, whose children are the initial value and the collection. Its type is the type of the initial value.
+    #[must_use]
+    pub fn fold(function: FunctionReference<BinaryOperator>, result_type_id: TypeId) -> Self {
+        Self {
+            type_id: result_type_id,
+            kind: NodeKind::Fold { function },
+            child_count: ChildCount::TWO,
         }
     }
 
@@ -194,13 +249,13 @@ mod tests {
     }
 
     #[test]
-    fn test_builtin_call_has_the_arity_of_the_builtin() {
+    fn test_operator_call_has_the_arity_of_the_operator() {
         assert_eq!(
-            NodeSpec::builtin_call(Builtin::Not, TypeId::BOOL).child_count(),
+            NodeSpec::operator_call(UnaryOperator::Not.into(), TypeId::BOOL).child_count(),
             ChildCount::ONE
         );
         assert_eq!(
-            NodeSpec::builtin_call(Builtin::Add, TypeId::F64).child_count(),
+            NodeSpec::operator_call(BinaryOperator::Add.into(), TypeId::F64).child_count(),
             ChildCount::TWO
         );
     }
@@ -248,6 +303,33 @@ mod tests {
         assert_eq!(match_expression.type_id, TypeId::BOOL);
         assert_eq!(match_expression.kind, NodeKind::Match { patterns });
         assert_eq!(match_expression.child_count(), ChildCount::THREE);
+    }
+
+    #[test]
+    fn test_collection_specs_have_the_children_that_their_kinds_describe() {
+        let type_id: TypeId = TypeId::STRING;
+
+        for (spec, kind) in [
+            (NodeSpec::empty_list(type_id), NodeKind::EmptyList),
+            (NodeSpec::empty_map(type_id), NodeKind::EmptyMap),
+            (NodeSpec::empty_set(type_id), NodeKind::EmptySet),
+        ] {
+            assert_eq!(spec.type_id, type_id);
+            assert_eq!(spec.kind, kind);
+            assert_eq!(spec.child_count(), ChildCount::NONE);
+        }
+
+        let function: FunctionReference<UnaryOperator> = FunctionReference::Operator(UnaryOperator::Not);
+        let map: NodeSpec = NodeSpec::map(function.clone(), type_id);
+        assert_eq!(map.type_id, type_id);
+        assert_eq!(map.kind, NodeKind::Map { function });
+        assert_eq!(map.child_count(), ChildCount::ONE);
+
+        let function: FunctionReference<BinaryOperator> = FunctionReference::Operator(BinaryOperator::Add);
+        let fold: NodeSpec = NodeSpec::fold(function.clone(), type_id);
+        assert_eq!(fold.type_id, type_id);
+        assert_eq!(fold.kind, NodeKind::Fold { function });
+        assert_eq!(fold.child_count(), ChildCount::TWO);
     }
 
     #[test]
