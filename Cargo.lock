@@ -43,6 +43,18 @@ name = "carbide_cli"
 version = "0.1.0"
 
 [[package]]
+name = "carbide_compiler"
+version = "0.1.0"
+dependencies = [
+ "carbide_ast",
+ "carbide_checker",
+ "carbide_parser",
+ "carbide_types",
+ "carbide_vm",
+ "thiserror",
+]
+
+[[package]]
 name = "carbide_parser"
 version = "0.1.0"
 dependencies = [
@@ -56,6 +68,16 @@ dependencies = [
 name = "carbide_types"
 version = "0.1.0"
 dependencies = [
+ "smol_str",
+ "thiserror",
+]
+
+[[package]]
+name = "carbide_vm"
+version = "0.1.0"
+dependencies = [
+ "carbide_ast",
+ "carbide_types",
  "smol_str",
  "thiserror",
 ]

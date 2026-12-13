@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# Test-only accessors on the types of this crate, for the tests of crates that depend on it.
+# Test-only accessors and constructors on the types of this crate, for the tests of crates that depend on it.
 test-support = []
 
 [dependencies]

@@ -204,7 +204,7 @@ impl EnumDef {
     /// The variants, each with its index.
     pub fn indexed_variants(&self) -> impl Iterator<Item = (VariantIndex, &VariantDef)> {
         self.variants.iter().enumerate().map(|(position, variant)| {
-            let variant_index: u32 = u32::try_from(position).expect("an enum has fewer than 2^32 variants");
+            let variant_index: u16 = u16::try_from(position).expect("an enum has at most `u16::MAX` variants");
             (VariantIndex(variant_index), variant)
         })
     }
@@ -223,9 +223,18 @@ impl EnumDef {
     }
 }
 
-/// A position in the variants of one `EnumDef`.
+/// A position in the variants of one `EnumDef`, which has at most `u16::MAX` of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VariantIndex(u32);
+pub struct VariantIndex(u16);
+
+impl VariantIndex {
+    /// Makes an index without an enum to take it from, for tests of code that handles variants.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn for_test(index: u16) -> Self {
+        Self(index)
+    }
+}
 
 /// A type, with the `TypeId`s of the types that it is made of.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
