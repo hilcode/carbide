@@ -16,6 +16,9 @@ pub enum AstError {
     #[error("A node would be deeper than the maximum depth of {maximum:?}")]
     DepthLimitExceeded { maximum: Depth },
 
+    #[error("A rewrite would hold more nodes than its limit allows, or than can be numbered")]
+    TooManyNodes,
+
     #[error("The AST buffer has no nodes")]
     EmptyAstBuffer,
 

@@ -210,6 +210,15 @@ impl NodeSpec {
         }
     }
 
+    /// A node of any kind, for code that moves nodes around and has already checked that they fit together.
+    pub(crate) fn new(type_id: TypeId, kind: NodeKind, child_count: ChildCount) -> Self {
+        Self {
+            type_id,
+            kind,
+            child_count,
+        }
+    }
+
     pub(crate) fn child_count(&self) -> ChildCount {
         self.child_count
     }

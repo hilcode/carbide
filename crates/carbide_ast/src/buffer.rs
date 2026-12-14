@@ -5,6 +5,7 @@ use crate::node::{AstNode, NodeSpec};
 use crate::node_position::{NodePosition, NodeTable, SubtreeSize};
 use crate::node_ref::NodeRef;
 use carbide_types::TypeId;
+use std::iter::from_fn;
 
 /// Builds an `AstBuffer` from nodes given in post-order: every node comes after its children, so the last
 /// node is the root. Nothing is checked until `finish`, which is the only place that establishes the tree.
@@ -121,6 +122,16 @@ impl AstBuffer {
     /// Every node, children before their parents.
     pub fn node_refs(&self) -> impl ExactSizeIterator<Item = NodeRef<'_>> {
         self.nodes.positions().map(|position| NodeRef::new(self, position))
+    }
+
+    /// The nodes of the tree, each parent before its children, the first child's subtree before the second child.
+    pub fn tree_preorder(&self) -> impl Iterator<Item = NodeRef<'_>> {
+        let mut pending: Vec<NodeRef<'_>> = vec![self.root()];
+        from_fn(move || {
+            let node: NodeRef<'_> = pending.pop()?;
+            pending.extend(node.children().collect::<Vec<NodeRef<'_>>>().into_iter().rev());
+            Some(node)
+        })
     }
 
     #[must_use]

@@ -1,31 +1,8 @@
 use crate::error::VmError;
 use crate::value::Value;
-use carbide_ast::{BinaryOperator, UnaryOperator};
+use carbide_ast::{BinaryOperator, CheckedInteger, UnaryOperator};
 use carbide_types::PrimitiveType;
 use std::cmp::Ordering;
-
-/// An integer type with checked arithmetic.
-trait CheckedInteger: Copy + PartialEq + Default {
-    fn checked_add(self, other: Self) -> Option<Self>;
-    fn checked_sub(self, other: Self) -> Option<Self>;
-    fn checked_mul(self, other: Self) -> Option<Self>;
-    fn checked_div(self, other: Self) -> Option<Self>;
-    fn checked_rem(self, other: Self) -> Option<Self>;
-}
-
-macro_rules! implement_checked_integer {
-    ($($integer:ty),*) => {$(
-        impl CheckedInteger for $integer {
-            fn checked_add(self, other: Self) -> Option<Self> { <$integer>::checked_add(self, other) }
-            fn checked_sub(self, other: Self) -> Option<Self> { <$integer>::checked_sub(self, other) }
-            fn checked_mul(self, other: Self) -> Option<Self> { <$integer>::checked_mul(self, other) }
-            fn checked_div(self, other: Self) -> Option<Self> { <$integer>::checked_div(self, other) }
-            fn checked_rem(self, other: Self) -> Option<Self> { <$integer>::checked_rem(self, other) }
-        }
-    )*};
-}
-
-implement_checked_integer!(i64, u64, i128, u128);
 
 /// The built-in functions, applied to values whose types the checker has verified.
 pub(crate) struct Arithmetic;
@@ -119,8 +96,8 @@ impl Arithmetic {
                 return Err(VmError::DivideByZero)
             }
             BinaryOperator::Divide => left.checked_div(right),
-            // The only failure left is `MIN % -1`, whose mathematical result is 0, as it is for the narrower widths.
-            BinaryOperator::Remainder => Some(left.checked_rem(right).unwrap_or_default()),
+            // `MIN % -1` is 0, its mathematical result, as it is for the narrower widths.
+            BinaryOperator::Remainder => left.remainder(right),
             other => panic!("`{other}` is not an arithmetic function"),
         };
         result.ok_or(VmError::IntegerOverflow)
