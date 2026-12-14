@@ -16,6 +16,9 @@ pub enum AstError {
     #[error("A node would be deeper than the maximum depth of {maximum:?}")]
     DepthLimitExceeded { maximum: Depth },
 
+    #[error("The node at position '{position:?}' is not a literal")]
+    NotALiteral { position: NodePosition },
+
     #[error("A rewrite would hold more nodes than its limit allows, or than can be numbered")]
     TooManyNodes,
 

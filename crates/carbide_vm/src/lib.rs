@@ -5,6 +5,7 @@
 mod arithmetic;
 mod collection;
 mod error;
+mod gas;
 mod host;
 mod host_type;
 mod opcode;
@@ -16,6 +17,7 @@ mod value_kind;
 mod vm;
 
 pub use error::VmError;
+pub use gas::Gas;
 pub use host::{BoundProgram, HostError, HostFunction, HostRegistry, HostRegistryError};
 pub use host_type::HostType;
 pub use opcode::OpCode;

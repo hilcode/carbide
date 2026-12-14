@@ -15,6 +15,8 @@ pub enum VmError {
     NegativeSquareRoot,
     #[error("Integer overflow")]
     IntegerOverflow,
+    #[error("The gas limit was reached")]
+    GasExhausted,
     #[error("Host function `{0}` is not registered")]
     UnboundHostFunction(SmolStr),
     #[error("Host function `{0}` is registered with another signature than the program declares")]

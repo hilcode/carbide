@@ -210,8 +210,10 @@ impl NodeSpec {
         }
     }
 
-    /// A node of any kind, for code that moves nodes around and has already checked that they fit together.
-    pub(crate) fn new(type_id: TypeId, kind: NodeKind, child_count: ChildCount) -> Self {
+    /// A node of any kind. The kind-specific constructors say how many children a kind has; this one is for code
+    /// that handles nodes by kind, and whose `child_count` is the one that the kind describes.
+    #[must_use]
+    pub fn new(type_id: TypeId, kind: NodeKind, child_count: ChildCount) -> Self {
         Self {
             type_id,
             kind,
@@ -327,6 +329,12 @@ mod tests {
         assert_eq!(match_expression.type_id, TypeId::BOOL);
         assert_eq!(match_expression.kind, NodeKind::Match { patterns });
         assert_eq!(match_expression.child_count(), ChildCount::THREE);
+    }
+
+    #[test]
+    fn test_a_spec_of_any_kind_keeps_what_it_is_given() {
+        let spec: NodeSpec = NodeSpec::new(TypeId::BOOL, NodeKind::IfBranch, ChildCount::THREE);
+        assert_eq!(spec, NodeSpec::if_branch(TypeId::BOOL));
     }
 
     #[test]

@@ -68,9 +68,13 @@ pub(crate) struct NodeTable {
 }
 
 impl NodeTable {
+    pub(crate) fn len(&self) -> u32 {
+        u32::try_from(self.nodes.len()).expect("an AST holds fewer than 2^32 nodes")
+    }
+
     /// The position that the next pushed node gets.
     pub(crate) fn next_position(&self) -> NodePosition {
-        NodePosition(u32::try_from(self.nodes.len()).expect("an AST holds fewer than 2^32 nodes"))
+        NodePosition(self.len())
     }
 
     pub(crate) fn push(&mut self, node: AstNode) {
@@ -78,7 +82,7 @@ impl NodeTable {
     }
 
     pub(crate) fn positions(&self) -> impl ExactSizeIterator<Item = NodePosition> {
-        (0..self.next_position().0).map(NodePosition)
+        (0..self.len()).map(NodePosition)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &AstNode> {

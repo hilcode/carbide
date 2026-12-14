@@ -1,0 +1,20 @@
+[package]
+name = "carbide_gp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+carbide_types = { path = "../carbide_types" }
+carbide_ast = { path = "../carbide_ast" }
+carbide_vm = { path = "../carbide_vm" }
+smallvec.workspace = true
+thiserror.workspace = true
+rand = "0.10.5"
+rand_distr = "0.6.0"
+# rayon.workspace = true
+
+[dev-dependencies]
+carbide_compiler = { path = "../carbide_compiler" }
+carbide_types = { path = "../carbide_types", features = ["test-support"] }
+smol_str.workspace = true

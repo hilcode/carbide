@@ -1,6 +1,8 @@
 use crate::child_count::ChildCount;
 use crate::depth::Depth;
 use crate::error::AstError;
+use crate::kind::NodeKind;
+use crate::literal::LiteralValue;
 use crate::node::{AstNode, NodeSpec};
 use crate::node_position::{NodePosition, NodeTable, SubtreeSize};
 use crate::node_ref::NodeRef;
@@ -170,6 +172,37 @@ impl AstBuffer {
         )
     }
 
+    /// A copy of this buffer in which the literal `target` has the value `literal`, which has the same type.
+    pub fn with_literal_replaced(&self, target: NodeRef<'_>, literal: LiteralValue) -> Result<AstBuffer, AstError> {
+        self.check_owns(target)?;
+        if !matches!(target.kind(), NodeKind::Literal(_)) {
+            return Err(AstError::NotALiteral {
+                position: target.position(),
+            });
+        }
+        let found: TypeId = literal.type_id();
+        if target.type_id() != found {
+            return Err(AstError::TypeMismatch {
+                expected: target.type_id(),
+                found,
+            });
+        }
+        let (before, _, after): (&[AstNode], &[AstNode], &[AstNode]) = self.nodes.split_around(target.subtree_range());
+        Self::from_specs(
+            before
+                .iter()
+                .map(AstNode::to_spec)
+                .chain([NodeSpec::literal(literal)])
+                .chain(after.iter().map(AstNode::to_spec)),
+        )
+    }
+
+    /// How many nodes the tree has.
+    #[must_use]
+    pub fn node_count(&self) -> u32 {
+        self.nodes.len()
+    }
+
     fn check_owns(&self, node: NodeRef<'_>) -> Result<(), AstError> {
         if node.belongs_to(self) {
             Ok(())
@@ -183,8 +216,6 @@ impl AstBuffer {
 mod tests {
     use super::*;
     use crate::builtin::{BinaryOperator, Operator, UnaryOperator};
-    use crate::kind::NodeKind;
-    use crate::literal::LiteralValue;
 
     fn leaf(value: f64) -> NodeSpec {
         NodeSpec::literal(LiteralValue::F64(value))
@@ -397,5 +428,57 @@ mod tests {
             buffer.with_subtree_replaced(other.root(), &sum()),
             Err(AstError::ForeignNode)
         );
+    }
+
+    #[test]
+    fn test_node_count_counts_every_node() {
+        assert_eq!(sum().node_count(), 3);
+        assert_eq!(product_of_sum().node_count(), 5);
+    }
+
+    #[test]
+    fn test_literal_replacement_changes_only_that_literal() {
+        let buffer: AstBuffer = sum();
+        let first: NodeRef<'_> = buffer.root().children().next().unwrap();
+        let replaced: AstBuffer = buffer.with_literal_replaced(first, LiteralValue::F64(7.0)).unwrap();
+        let literals: Vec<NodeKind> = replaced
+            .node_refs()
+            .map(|node: NodeRef<'_>| node.kind().clone())
+            .collect();
+        assert_eq!(literals[0], literal_kind(7.0));
+        assert_eq!(literals[1], literal_kind(3.0));
+        assert_eq!(replaced.node_count(), buffer.node_count());
+        assert_eq!(buffer, sum());
+    }
+
+    #[test]
+    fn test_literal_replacement_errors() {
+        let buffer: AstBuffer = sum();
+        let first: NodeRef<'_> = buffer.root().children().next().unwrap();
+        assert_eq!(
+            buffer.with_literal_replaced(first, LiteralValue::Bool(true)),
+            Err(AstError::TypeMismatch {
+                expected: TypeId::F64,
+                found: TypeId::BOOL
+            })
+        );
+        assert!(matches!(
+            buffer.with_literal_replaced(buffer.root(), LiteralValue::F64(1.0)),
+            Err(AstError::NotALiteral { .. })
+        ));
+        let other: AstBuffer = sum();
+        assert_eq!(
+            buffer.with_literal_replaced(other.root(), LiteralValue::F64(1.0)),
+            Err(AstError::ForeignNode)
+        );
+    }
+
+    #[test]
+    fn test_node_references_are_equal_only_within_one_buffer() {
+        let buffer: AstBuffer = sum();
+        let other: AstBuffer = sum();
+        assert_eq!(buffer.root(), buffer.root());
+        assert_ne!(buffer.root(), other.root());
+        assert_ne!(buffer.root(), buffer.root().children().next().unwrap());
     }
 }

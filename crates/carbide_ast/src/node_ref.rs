@@ -14,6 +14,15 @@ pub struct NodeRef<'buffer> {
     position: NodePosition,
 }
 
+/// Two references are equal if they are the same node of the same buffer.
+impl PartialEq for NodeRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.buffer, other.buffer) && self.position == other.position
+    }
+}
+
+impl Eq for NodeRef<'_> {}
+
 impl<'buffer> NodeRef<'buffer> {
     pub(crate) fn new(buffer: &'buffer AstBuffer, position: NodePosition) -> Self {
         Self { buffer, position }
@@ -46,6 +55,10 @@ impl<'buffer> NodeRef<'buffer> {
             remaining = fewer;
         }
         children.into_iter().rev()
+    }
+
+    pub(crate) fn position(self) -> NodePosition {
+        self.position
     }
 
     pub(crate) fn belongs_to(self, buffer: &AstBuffer) -> bool {

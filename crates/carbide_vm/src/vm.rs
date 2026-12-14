@@ -1,6 +1,7 @@
 use crate::arithmetic::Arithmetic;
 use crate::collection::Collections;
 use crate::error::VmError;
+use crate::gas::Gas;
 use crate::host::{BoundProgram, HostCalls, HostRegistry};
 use crate::opcode::OpCode;
 use crate::program::{FunctionEntry, Program};
@@ -30,10 +31,26 @@ struct Run<'run> {
 /// The operand stack holds the locals of every active call, each call's locals directly below its temporaries.
 /// Both stacks are allocated to the sizes that the program declares before it starts and never grow while it runs.
 /// A VM can run any number of programs one after the other, reusing its allocations.
-#[derive(Debug, Default)]
+///
+/// A run may be given a gas limit (`execute_with_gas`): it ends with `VmError::GasExhausted` once it has taken that
+/// many steps. Without a limit, a run takes as many as it needs.
+#[derive(Debug)]
 pub struct CarbideVm {
     stack: Vec<Value>,
     frames: Vec<CallFrame>,
+    gas_limit: u64,
+    gas_remaining: u64,
+}
+
+impl Default for CarbideVm {
+    fn default() -> Self {
+        Self {
+            stack: Vec::new(),
+            frames: Vec::new(),
+            gas_limit: Gas::UNLIMITED.steps(),
+            gas_remaining: Gas::UNLIMITED.steps(),
+        }
+    }
 }
 
 impl CarbideVm {
@@ -66,9 +83,20 @@ impl CarbideVm {
     /// Calls the entry function of `program`, which takes no arguments, and returns its result. The program must not
     /// call host functions; use `execute_with_context` for one that does.
     pub fn execute(&mut self, program: &Program) -> Result<Value, VmError> {
+        self.execute_with_gas(program, Gas::UNLIMITED)
+    }
+
+    /// Like `execute`, but fails with `VmError::GasExhausted` when the run would take more than `gas_limit` steps.
+    pub fn execute_with_gas(&mut self, program: &Program, gas_limit: Gas) -> Result<Value, VmError> {
         let registry: HostRegistry<()> = HostRegistry::new();
         let bound: BoundProgram<'_, ()> = registry.bind(program)?;
-        self.execute_with_context(&bound, &())
+        self.execute_with_context_and_gas(&bound, &(), gas_limit)
+    }
+
+    /// The gas that the last run spent, whether it succeeded or not. Zero before the first run.
+    #[must_use]
+    pub fn gas_used(&self) -> Gas {
+        Gas::new(self.gas_limit - self.gas_remaining)
     }
 
     /// Like `execute`, for a program that may call host functions, which are bound to it and read `context`. The
@@ -78,9 +106,22 @@ impl CarbideVm {
         bound: &BoundProgram<'_, Context>,
         context: &Context,
     ) -> Result<Value, VmError> {
+        self.execute_with_context_and_gas(bound, context, Gas::UNLIMITED)
+    }
+
+    /// Like `execute_with_context`, but fails with `VmError::GasExhausted` when the run would take more than
+    /// `gas_limit` steps.
+    pub fn execute_with_context_and_gas<Context>(
+        &mut self,
+        bound: &BoundProgram<'_, Context>,
+        context: &Context,
+        gas_limit: Gas,
+    ) -> Result<Value, VmError> {
         let program: &Program = bound.program();
         self.stack.clear();
         self.frames.clear();
+        self.gas_limit = gas_limit.steps();
+        self.gas_remaining = gas_limit.steps();
         self.reserve_for(program);
         self.run(&Run {
             program,
@@ -125,6 +166,7 @@ impl CarbideVm {
         calls_below: usize,
     ) -> Result<Option<Value>, VmError> {
         let program: &Program = run.program;
+        self.spend_gas()?;
         match instruction {
             OpCode::PushConstant(index) => self.stack.push(program.constants()[index as usize].clone()),
             OpCode::GetLocal(slot) => self.get_local(slot),
@@ -223,6 +265,12 @@ impl CarbideVm {
         Ok(None)
     }
 
+    /// Takes one step out of the gas limit.
+    fn spend_gas(&mut self) -> Result<(), VmError> {
+        self.gas_remaining = self.gas_remaining.checked_sub(1).ok_or(VmError::GasExhausted)?;
+        Ok(())
+    }
+
     /// Starts a call whose arguments are on top of the stack. Returns the address of its first instruction.
     fn enter(&mut self, callee: &FunctionEntry, return_address: usize) -> usize {
         let locals_base: usize = self.stack.len() - callee.parameter_count();
@@ -278,6 +326,7 @@ impl CarbideVm {
         };
         let mut transformed: Vector<Value> = Vector::new();
         for element in elements {
+            self.spend_gas()?;
             transformed.push_back(transform(self, element)?);
         }
         self.stack.push(Value::List(transformed));
@@ -295,16 +344,19 @@ impl CarbideVm {
         match collection {
             Value::List(elements) => {
                 for element in elements {
+                    self.spend_gas()?;
                     accumulator = combine(self, accumulator, &[element])?;
                 }
             }
             Value::Set(elements) => {
                 for element in elements {
+                    self.spend_gas()?;
                     accumulator = combine(self, accumulator, &[element.into_value()])?;
                 }
             }
             Value::Map(entries) => {
                 for (key, value) in entries {
+                    self.spend_gas()?;
                     accumulator = combine(self, accumulator, &[key.into_value(), value])?;
                 }
             }
@@ -329,6 +381,7 @@ impl CarbideVm {
 mod tests {
     use super::CarbideVm;
     use crate::error::VmError;
+    use crate::gas::Gas;
     use crate::opcode::OpCode;
     use crate::ordered_value::OrderedValue;
     use crate::program::{FunctionEntry, Program};
@@ -587,6 +640,101 @@ mod tests {
         assert_eq!(vm.execute(&failing), Err(VmError::NegativeSquareRoot));
         assert_eq!(vm.execute(&succeeding), Ok(Value::Unit));
         assert_eq!(vm.execute(&succeeding), Ok(Value::Unit));
+    }
+
+    fn square_each_program() -> Program {
+        loop_program(
+            None,
+            OpCode::MapFunction(1),
+            vec![
+                OpCode::GetLocal(0),
+                OpCode::GetLocal(0),
+                OpCode::CallBinary {
+                    operator: BinaryOperator::Multiply,
+                    operand: PrimitiveType::I64,
+                },
+                OpCode::Return,
+            ],
+            1,
+        )
+    }
+
+    #[test]
+    fn test_a_run_within_its_gas_limit_succeeds_and_reports_the_gas_it_used() {
+        let program: Program =
+            single_function(vec![OpCode::PushConstant(0), OpCode::Return], vec![Value::Int(7)], 0, 1);
+        let mut vm: CarbideVm = CarbideVm::new();
+        assert_eq!(vm.gas_used(), Gas::new(0));
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(2)), Ok(Value::Int(7)));
+        assert_eq!(vm.gas_used(), Gas::new(2));
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(100)), Ok(Value::Int(7)));
+        assert_eq!(vm.gas_used(), Gas::new(2));
+        assert_eq!(vm.execute(&program), Ok(Value::Int(7)));
+        assert_eq!(vm.gas_used(), Gas::new(2));
+    }
+
+    #[test]
+    fn test_a_run_beyond_its_gas_limit_fails_and_the_vm_runs_again() {
+        let program: Program =
+            single_function(vec![OpCode::PushConstant(0), OpCode::Return], vec![Value::Int(7)], 0, 1);
+        let mut vm: CarbideVm = CarbideVm::new();
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(1)), Err(VmError::GasExhausted));
+        assert_eq!(vm.gas_used(), Gas::new(1));
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(0)), Err(VmError::GasExhausted));
+        assert_eq!(vm.gas_used(), Gas::new(0));
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(2)), Ok(Value::Int(7)));
+    }
+
+    #[test]
+    fn test_calls_and_elements_of_loops_spend_gas() {
+        let program: Program = square_each_program();
+        let mut vm: CarbideVm = CarbideVm::new();
+        // Three instructions in the entry function, then for each of the two elements one step for the element and
+        // four instructions in the function.
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(13)), Ok(ints(&[9, 16])));
+        assert_eq!(vm.gas_used(), Gas::new(13));
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(12)), Err(VmError::GasExhausted));
+    }
+
+    #[test]
+    fn test_each_element_of_a_fold_over_an_operator_spends_gas() {
+        let program: Program = loop_program(
+            Some(Value::Int(1)),
+            OpCode::FoldOperator {
+                operator: BinaryOperator::Add,
+                operand: PrimitiveType::I64,
+            },
+            vec![],
+            0,
+        );
+        let mut vm: CarbideVm = CarbideVm::new();
+        // Four instructions and two elements.
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(6)), Ok(Value::Int(8)));
+        assert_eq!(vm.execute_with_gas(&program, Gas::new(5)), Err(VmError::GasExhausted));
+    }
+
+    #[test]
+    fn test_a_map_over_an_empty_list_spends_only_its_instructions() {
+        let program: Program = Program::new(
+            vec![
+                OpCode::PushConstant(0),
+                OpCode::MapOperator {
+                    operator: UnaryOperator::SquareRoot,
+                    operand: PrimitiveType::F64,
+                },
+                OpCode::Return,
+            ],
+            vec![Value::List(imbl::Vector::new())],
+            vec![FunctionEntry::new(0, 0, 0)],
+            0,
+            1,
+            1,
+        );
+        let mut vm: CarbideVm = CarbideVm::new();
+        assert_eq!(
+            vm.execute_with_gas(&program, Gas::new(3)),
+            Ok(Value::List(imbl::Vector::new()))
+        );
     }
 
     #[test]

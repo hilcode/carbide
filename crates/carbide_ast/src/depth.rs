@@ -11,6 +11,12 @@ impl Depth {
     /// tree that a program (or a genetic operator) builds cannot overflow the stack of a walker.
     pub const MAXIMUM: Self = Self(256);
 
+    /// The depth of a tree with this many levels.
+    #[must_use]
+    pub const fn of(levels: u32) -> Self {
+        Self(levels)
+    }
+
     /// The depth of a node whose deepest child has this depth, or `None` if that would exceed `MAXIMUM`.
     #[must_use]
     pub(crate) const fn with_parent(self) -> Option<Self> {
@@ -36,6 +42,7 @@ mod tests {
     fn test_display_is_the_number_of_levels() {
         assert_eq!(Depth::MAXIMUM.to_string(), "256");
         assert_eq!(Depth::EMPTY.to_string(), "0");
+        assert_eq!(Depth::of(3).to_string(), "3");
     }
 
     #[test]
