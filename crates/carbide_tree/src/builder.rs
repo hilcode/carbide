@@ -1,4 +1,5 @@
 use crate::error::TreeError;
+use crate::forest::Forest;
 use crate::table::ChildCount;
 use crate::table::Entry;
 use crate::table::NodeLimit;
@@ -14,8 +15,9 @@ struct OpenSubtree {
     size: SubtreeSize,
 }
 
-/// Builds a tree from nodes given in post-order: every node comes after its children. This is the one place that
-/// establishes that a sequence of nodes is a tree, and that it is not too large.
+/// Builds a forest from nodes given in post-order: every node comes after its children. This is the one place that
+/// establishes that a sequence of nodes is a forest that is not too large, and, in `finish_tree`, that it is exactly
+/// one tree.
 #[derive(Debug)]
 pub struct TreeBuilder<Item> {
     nodes: NodeTable<Item>,
@@ -58,6 +60,11 @@ impl<Item> TreeBuilder<Item> {
         Ok(())
     }
 
+    #[must_use]
+    pub fn finish_forest(self) -> Forest<Item> {
+        Forest::new(self.nodes, self.limit)
+    }
+
     /// The tree that the nodes form.
     ///
     /// # Errors
@@ -66,7 +73,7 @@ impl<Item> TreeBuilder<Item> {
     pub fn finish_tree(self) -> Result<Tree<Item>, TreeError> {
         match self.open_subtrees.as_slice() {
             [] => Err(TreeError::EmptyTree),
-            [_root] => Ok(Tree::new(self.nodes, self.limit)),
+            [_root] => Ok(Tree::new(self.finish_forest())),
             [unattached, ..] => Err(TreeError::UnattachedSubtree { root: unattached.root }),
         }
     }

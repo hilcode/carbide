@@ -1,59 +1,48 @@
 use crate::builder::TreeBuilder;
 use crate::error::TreeError;
+use crate::forest::Forest;
 use crate::node::TreeNode;
 use crate::table::Entry;
 use crate::table::NodeLimit;
 use crate::table::NodePosition;
-use crate::table::NodeTable;
 
 /// One tree: nodes in which every node but the last is the child of exactly one node, so the last is the root.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tree<Item> {
-    nodes: NodeTable<Item>,
-    /// Not part of what a tree is, so two trees with the same nodes are equal whatever their limits.
-    limit: NodeLimit,
-}
-
-impl<Item: PartialEq> PartialEq for Tree<Item> {
-    fn eq(&self, other: &Self) -> bool {
-        self.nodes == other.nodes
-    }
+    forest: Forest<Item>,
 }
 
 impl<Item> Tree<Item> {
-    /// The nodes must form exactly one tree.
+    /// The forest must hold exactly one tree.
     #[must_use]
-    pub(crate) const fn new(nodes: NodeTable<Item>, limit: NodeLimit) -> Self {
-        Self { nodes, limit }
+    pub(crate) const fn new(forest: Forest<Item>) -> Self {
+        Self { forest }
     }
 
-    #[must_use]
-    pub(crate) const fn table(&self) -> &NodeTable<Item> {
-        &self.nodes
-    }
-
-    /// The limit that this tree was built to keep to, and that anything built from it keeps to as well.
     #[must_use]
     pub const fn limit(&self) -> NodeLimit {
-        self.limit
+        self.forest.limit()
     }
 
     #[must_use]
     pub fn root(&self) -> TreeNode<'_, Item> {
-        let last_position: NodePosition = self.nodes.last_position().expect("a tree has a root");
-        TreeNode::new(self, last_position)
+        let last_position: NodePosition = self.forest.nodes().last_position().expect("a tree has a root");
+        TreeNode::new(&self.forest, last_position)
     }
 
     /// Every node, children before their parents.
     pub fn nodes(&self) -> impl ExactSizeIterator<Item = TreeNode<'_, Item>> {
-        self.nodes.positions().map(|position| TreeNode::new(self, position))
+        self.forest
+            .nodes()
+            .positions()
+            .map(|position| TreeNode::new(&self.forest, position))
     }
 
     /// # Errors
     ///
     /// If `node` belongs to another tree.
     pub fn check_owns(&self, node: TreeNode<'_, Item>) -> Result<(), TreeError> {
-        if node.belongs_to(self) {
+        if node.belongs_to(&self.forest) {
             Ok(())
         } else {
             Err(TreeError::ForeignNode)
@@ -69,7 +58,7 @@ impl<Item: Clone> Tree<Item> {
     /// If `subtree_root` belongs to another tree.
     pub fn subtree(&self, subtree_root: TreeNode<'_, Item>) -> Result<Self, TreeError> {
         self.check_owns(subtree_root)?;
-        self.build_from(self.nodes.within(subtree_root.subtree_range()))
+        self.build_from(self.forest.nodes().within(subtree_root.subtree_range()))
     }
 
     /// A copy of this tree in which the subtree below `target` is replaced by a copy of `replacement`. This tree,
@@ -80,7 +69,11 @@ impl<Item: Clone> Tree<Item> {
     /// If `target` belongs to another tree, or if the result would exceed the limit of this tree.
     pub fn with_subtree_replaced(&self, target: TreeNode<'_, Item>, replacement: &Self) -> Result<Self, TreeError> {
         self.check_owns(target)?;
-        self.build_from(self.nodes.replacing(target.subtree_range(), &replacement.nodes))
+        self.build_from(
+            self.forest
+                .nodes()
+                .replacing(target.subtree_range(), replacement.forest.nodes()),
+        )
     }
 
     /// A tree of copies of `entries`, with the limit of this one.
@@ -88,7 +81,7 @@ impl<Item: Clone> Tree<Item> {
     where
         Item: 'entry,
     {
-        let mut builder: TreeBuilder<Item> = TreeBuilder::new(self.limit);
+        let mut builder: TreeBuilder<Item> = TreeBuilder::new(self.limit());
         for entry in entries {
             builder.push(entry.item().clone(), entry.child_count())?;
         }
@@ -143,6 +136,7 @@ mod tests {
     fn test_single_node() {
         let only: Tree<&str> = Tree::of(&[("only", 0)]);
         assert_eq!(*only.root().item(), "only");
+        assert!(only.root().is_leaf());
         assert!(only.root().child_list().is_empty());
         assert_eq!(only.nodes().len(), 1);
     }
@@ -154,6 +148,7 @@ mod tests {
         let root: TreeNode<'_, &str> = only.root();
         let cloned: TreeNode<'_, &str> = root.clone();
         assert_eq!(cloned.item(), root.item());
+        assert!(cloned.is_leaf());
     }
 
     #[test]
@@ -172,7 +167,7 @@ mod tests {
         let children: Vec<TreeNode<'_, &str>> = product.root().child_list();
         assert_eq!(ItemNames::of(&children), ["sum", "c"]);
         assert_eq!(ItemNames::of(&children[0].child_list()), ["a", "b"]);
-        assert!(children[1].child_list().is_empty());
+        assert!(children[1].is_leaf());
         assert_eq!(
             ItemNames::of(&product.nodes().collect::<Vec<_>>()),
             ["a", "b", "sum", "c", "product"]
@@ -234,12 +229,13 @@ mod tests {
     }
 
     #[test]
-    fn test_limit_counts_the_nodes_without_a_parent() {
+    fn test_limit_counts_every_node_of_a_forest() {
         let mut builder: TreeBuilder<&str> = TreeBuilder::new(NodeLimit::new(3));
         for name in ["a", "b", "c"] {
             builder.push(name, ChildCount::NONE).unwrap();
         }
         assert_eq!(builder.push("d", ChildCount::NONE), Err(TreeError::TooManyNodes));
+        assert_eq!(ItemNames::of(&builder.finish_forest().roots()), ["a", "b", "c"]);
     }
 
     #[test]
@@ -260,6 +256,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(limited.limit(), NodeLimit::new(5));
+        assert_eq!(limited.root().limit(), NodeLimit::new(5));
         let sum: TreeNode<'_, &str> = limited.root().child_list()[0];
         assert_eq!(limited.subtree(sum).unwrap().limit(), NodeLimit::new(5));
         let replacement: Tree<&str> = Tree::of(&[("x", 0), ("y", 0), ("z", 0), ("sum", 3)]);

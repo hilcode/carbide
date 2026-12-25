@@ -7,6 +7,6 @@ pub enum AstError {
     #[error(transparent)]
     Tree(#[from] TreeError),
 
-    #[error("Subtree replacement type mismatch: expected type identifier '{expected:?}', found '{found:?}'")]
+    #[error("Subtree replacement type mismatch: expected type identifier `{expected:?}`, found `{found:?}`")]
     TypeMismatch { expected: TypeId, found: TypeId },
 }

@@ -66,6 +66,9 @@ states unrepresentable.
   then `Write`, not `use std::io;` then `io::Write`. `use std::fs::create_dir_all;`
   then `create_dir_all(path)`. Module-qualified call sites read as "code path", not
   "what is being done".
+- **Import third-party items from the crate that defines them.** `use smol_str::SmolStr;`, never
+  through a re-export of one of our own crates. A crate that uses a third-party crate depends on it
+  directly, and our crates don't re-export third-party items.
 - **Don't fully-qualify types in code bodies.** Add a `use` and reference the short
   name. Never prefix with `::std::`; use `std::`.
 - **Give every free function a typed home.**

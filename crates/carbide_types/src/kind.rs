@@ -37,7 +37,7 @@ macro_rules! define_primitive_types {
 }
 
 define_primitive_types! {
-    Unit => UNIT, "()";
+    Void => VOID, "Void";
     Bool => BOOL, "Bool";
     I8 => I8, "Int8";
     I16 => I16, "Int16";

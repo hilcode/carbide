@@ -34,7 +34,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 - **Expected Outcomes**:
   - Thread-safe registration verified under concurrent multi-threaded registration of one name.
   - Flat AST vector allocation with safe node handles (`NodeRef`), where a handle borrows its buffer, so it cannot outlive the buffer, and another buffer refuses it.
-  - Unit tests covering cardinality edge cases (zero-field unit/structs, new-types, multi-field product types).
+  - Unit tests covering cardinality edge cases (zero-field structs, new-types, multi-field product types).
 
 ### Milestone 2: S-Expression Lexer & Parser (`carbide_parser`)
 **Focus**: Turning source text into a syntax tree.
@@ -57,6 +57,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Field access resolution: the instance must be a struct that has the named field.
   - Rejection of recursion: any cycle in the call graph is an error (recursion support comes later).
   - Exhaustiveness checking of `match`.
+- **To consider**: the number of children of a syntax tree node is only a convention of its `ExpressionKind` (`If` has three, `Let` one for each binding and then the body, `Match` the scrutinee and then one for each arm), so the checker has to index or zip `children()` itself. Accessors that pair each binding with its value and each arm with its body may be worth adding.
 - **Expected Outcomes**:
   - Every `AstNode` in a checked `Module` carries a correct `TypeId`.
   - Ill-typed programs are rejected with descriptive errors with source locations.
@@ -85,6 +86,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - `carbide check` and `carbide run`.
   - `TypeId`-driven printer for the result of `main`.
   - Rendering of parse, type, and runtime errors.
+  - Escaping of unprintable characters, such as control characters and text direction overrides, in error messages. Several messages copy source text as it is (invalid escapes, malformed numbers, field accesses, and the names in a `NameError`), so a source file could send control sequences to the terminal. Escape them in one place, where a message is displayed, and leave quotes, backslashes, other non-ASCII text, and the zero-width joiners (allowed in names) alone.
 - **Expected Outcomes**:
   - A `.cb` program runs end to end and prints its result in Carbide syntax.
   - End-to-end CLI tests covering successful runs and each class of error.

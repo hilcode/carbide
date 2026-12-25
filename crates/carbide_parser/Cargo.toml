@@ -1,0 +1,17 @@
+[package]
+name = "carbide_parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+carbide_types.workspace = true
+carbide_ast.workspace = true
+carbide_tree.workspace = true
+smallvec.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+carbide_types = { workspace = true, features = ["test-support"] }
+carbide_ast = { workspace = true, features = ["test-support"] }

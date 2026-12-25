@@ -1,3 +1,4 @@
+use crate::error::TreeError;
 use std::ops::Index;
 
 /// How many children a node has.
@@ -24,11 +25,23 @@ impl ChildCount {
         }
     }
 
+    pub(crate) const fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
     /// Where the children of a node begin among `available` nodes that have no parent, or `None` if there are
     /// fewer than this many.
     #[must_use]
     pub(crate) const fn first_child_among(self, available: usize) -> Option<usize> {
         available.checked_sub(self.0 as usize)
+    }
+}
+
+impl TryFrom<usize> for ChildCount {
+    type Error = TreeError;
+
+    fn try_from(count: usize) -> Result<Self, TreeError> {
+        u32::try_from(count).map(Self).map_err(|_| TreeError::TooManyNodes)
     }
 }
 
@@ -47,7 +60,7 @@ impl SubtreeSize {
     }
 }
 
-/// The most nodes that a tree may hold. Because a subtree is part of its tree, this also bounds every
+/// The most nodes that a tree or forest may hold. Because a subtree is part of its tree, this also bounds every
 /// subtree size and every position, which are 32 bits wide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeLimit(u32);
@@ -61,8 +74,9 @@ impl NodeLimit {
         Self(node_count)
     }
 
+    /// Whether something that already holds `node_count` nodes may hold one more.
     #[must_use]
-    pub(crate) fn allows_another_after(self, node_count: usize) -> bool {
+    pub fn allows_another_after(self, node_count: usize) -> bool {
         u32::try_from(node_count).is_ok_and(|node_count: u32| node_count < self.0)
     }
 }
@@ -223,6 +237,7 @@ mod tests {
     use super::NodePosition;
     use super::NodeRange;
     use super::SubtreeSize;
+    use crate::error::TreeError;
 
     #[test]
     fn test_without_one_child_counts_down_to_none() {
@@ -236,6 +251,12 @@ mod tests {
         assert_eq!(ChildCount::NONE.first_child_among(0), Some(0));
         assert_eq!(ChildCount::TWO.first_child_among(5), Some(3));
         assert_eq!(ChildCount::TWO.first_child_among(1), None);
+    }
+
+    #[test]
+    fn test_child_count_from_a_length() {
+        assert_eq!(ChildCount::try_from(3_usize), Ok(ChildCount::new(3)));
+        assert_eq!(ChildCount::try_from(usize::MAX), Err(TreeError::TooManyNodes));
     }
 
     #[test]

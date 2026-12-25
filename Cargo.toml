@@ -3,6 +3,7 @@ members = [
     "crates/carbide_types",
     "crates/carbide_tree",
     "crates/carbide_ast",
+    "crates/carbide_parser",
     "crates/carbide_cli",
 ]
 resolver = "2"
@@ -13,6 +14,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+carbide_ast = { path = "crates/carbide_ast" }
 carbide_tree = { path = "crates/carbide_tree" }
 carbide_types = { path = "crates/carbide_types" }
 smol_str = "0.3"

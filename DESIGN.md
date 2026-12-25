@@ -59,7 +59,7 @@ Carbide primitives mirror Rust's core bit-width types. Literals carry explicit o
 
 | Type | Type Identifier | Literal Example | Internal Storage |
 | :--- | :--- | :--- | :--- |
-| **Unit** | `()` | `()` | 0 bytes (`()`) |
+| **Void** | `Void` | `()` | 0 bytes (`()`) |
 | **Boolean** | `Bool` | `true`, `false` | `bool` (`u8`) |
 | **Integers** | `Int8`..`Int128`, `Word8`..`Word128` | `42i32`, `-10i64`, `255u8` | Primitive ints |
 | **Floats** | `Float32`, `Float64` | `3.14159f64`, `1.0f32` | `f32` / `f64` |
@@ -69,20 +69,21 @@ Carbide primitives mirror Rust's core bit-width types. Literals carry explicit o
 #### Lexical Rules
 * Words are separated only by whitespace and parentheses. Quotes and `#` do not end a word, so `don't` and `a"b"` are single, invalid names; write `a "b"`.
 * A word starting with an ASCII digit (`0` to `9`), optionally after `+` or `-`, is a number; any other word is a name.
-* Every number carries a type suffix; an unsuffixed number is an error. Integer literals must fit their type. Float literals must be finite, and one that is not written as zero must not round to zero (`1e-999f64` is out of range). A leading sign is part of the literal.
+* Every number carries a type suffix; an unsuffixed number is an error. Integer literals must fit their type. Float literals must be finite, and one that is not written as zero must not round to zero (`1e-999f64` is out of range). A leading sign is part of the literal. A `-` on an unsigned literal is always an error, even on zero (`-0u8`).
 * Integers may be written in binary (`0b1010u8`), octal (`0o17i32`), or hexadecimal (`0xFFu8`). The value must fit the type, so `0xFFi8` is out of range and `-0x80i8` is not.
 * Digits may be separated by `_` after the first (`1_000_000i64`, `0b1111_0000u8`).
 * Floats are decimal, may have an exponent (`1e-3f64`), and may omit the fraction (`2f64`). A fraction needs digits on both sides of the point: `0.5f64`, not `.5f64`.
 * String and character literals support the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, and `\u{...}`. They may not contain a raw line feed.
 * A string or character literal must be followed by whitespace, a parenthesis, or the end of the text, as a word is: `"a"b` and `"a""b"` are errors.
 * Lists and field accesses may nest as deeply as memory allows. The lexer, the form reader, and the parser keep their pending work on a stack of their own, and the syntax tree stores expressions and patterns flat, in post-order, so nothing recurses once per level.
-* Source text is UTF-8 without a byte order mark; a leading one is an error. Whitespace is any Unicode whitespace, and a `#` comment runs to the end of the line.
+* Source text is UTF-8 without a byte order mark; a leading one is an error. Whitespace is any Unicode whitespace. The only line ending is a line feed (`\n`), so CRLF works too. A carriage return on its own is whitespace that does not end a line, or a comment.
 * Names consist of the characters that may continue a Unicode identifier (`XID_Continue`: letters, digits, combining marks, and `_`, among others) and `- + * / % < > = ! ?`. They cannot start with a combining mark. The zero-width non-joiner and joiner (U+200C, U+200D) are allowed, because some scripts need them to spell words correctly, so two names can look alike and still differ. Names are compared in normalization form C, so a precomposed `é` and an `e` followed by a combining accent are the same name.
-* Types and constructors start with an uppercase letter, including the primitive types; nothing else does. Struct, enum, and variant names are therefore capitalized, while function, field, parameter, and variable names are not. Literal suffixes are part of the literal and stay short: `i32` marks an `Int32`, `u8` a `Word8`, and `f64` a `Float64`.
+* Types and constructors start with an uppercase or titlecase letter, including the primitive types; nothing else does. Many scripts, such as Chinese, Arabic, Hebrew, and Devanagari, have no case, so their letters can start other names but not the name of a type or constructor. Struct, enum, and variant names are therefore capitalized, while function, field, parameter, and variable names are not. Literal suffixes are part of the literal and stay short: `i32` marks an `Int32`, `u8` a `Word8`, and `f64` a `Float64`.
 * The only qualified name is an enum constructor, such as `Shape::Circle`.
 * `.` is never part of a name. It is reserved for field access (§3.3).
 * `#` at the start of a token starts a comment that runs to the end of the line.
-* `new-type`, `struct`, `enum`, `function`, `function-host`, `let`, `if`, and `match` are reserved words, and so are the `Bool` literals `true` and `false`.
+* `Void` has exactly one value, written `()`; `()` is not a type name.
+* `new-type`, `struct`, `enum`, `function`, `function-host`, `let`, `if`, and `match` are reserved words. `true` and `false` are not reserved words but `Bool` literals, so, like a number, neither is a name.
 
 ### 3.2 String Storage: `SmolStr`
 Identifiers, symbols, and string literals use `SmolStr`:
@@ -159,7 +160,7 @@ Every distinct type in Carbide—primitives, ADTs, and the built-in collection a
 pub struct TypeId(u32);
 ```
 
-There is exactly one `TypeRegistry` in a program, so every `TypeId` comes from it and refers to a type in it; nothing checks that a `TypeId` belongs to a particular registry. Only the `TypeRegistry` creates `TypeId`s, and the number inside is not accessible: the registry looks types up by `TypeId`, and a `TypeId` is otherwise only compared and copied. The primitive types have the constants `TypeId::UNIT`, `TypeId::BOOL`, and so on.
+There is exactly one `TypeRegistry` in a program, so every `TypeId` comes from it and refers to a type in it; nothing checks that a `TypeId` belongs to a particular registry. Only the `TypeRegistry` creates `TypeId`s, and the number inside is not accessible: the registry looks types up by `TypeId`, and a `TypeId` is otherwise only compared and copied. The primitive types have the constants `TypeId::VOID`, `TypeId::BOOL`, and so on.
 
 #### Ground Type Monomorphization
 To guarantee $O(1)$ type matching during STGP crossover without runtime unification overhead, **generic container instantiations are monomorphized into ground types** during domain library loading. For example, `(List Float64)` and `(List UserId)` receive distinct, monomorphized `TypeId` values. Un-instantiated generic parameters do not exist in candidate programs during GP runs.
@@ -235,7 +236,7 @@ Source text reaches the VM in stages:
 
 `Text -> syntax tree (with source spans) -> name resolution & type checking -> typed AstBuffer -> bytecode`
 
-* **`carbide_parser`** turns text into an untyped syntax tree. Every syntax node carries its source span for error messages. Parsing stops at the first error it finds. That is not always the first one in the source: a form is checked before the forms inside it, so a malformed binding name or pattern is reported before an error in an earlier-written body. Function bodies and patterns are stored flat, in post-order, like an `AstBuffer`, so they nest without limit. The accepted forms are:
+* **`carbide_parser`** turns text into an untyped syntax tree. Every syntax node carries its source span for error messages. Parsing stops at the first error it finds. That is not always the first one in the source: the whole text is split into tokens and nested into lists before any form is interpreted, so a malformed token or an unbalanced parenthesis is reported before an earlier form that is wrong in another way. Also, a form is checked before the forms inside it, so a malformed binding name or pattern is reported before an error in an earlier-written body. Function bodies and patterns are stored flat, in post-order, like an `AstBuffer`, so they nest without limit. The accepted forms are:
   ```lisp
   (new-type Name Type)
   (struct Name (field Type)...)
@@ -251,7 +252,7 @@ Source text reaches the VM in stages:
   (Constructor argument...)              # new-type, struct, or enum value
   Constructor                            # same as (Constructor)
   (empty Type)                           # the empty List, Map, or Set of that type
-  (Option::None Type)                            # the absent value of the Option type with that element type
+  (Option::None Type)                    # the absent value of the Option type with that element type
   # A pattern is a variable name, Constructor, or (Constructor pattern...).
   # Constructor in a pattern is the same as (Constructor).
   # A Type is a name, or a name applied to types, such as (List Float64) or (Map String (Set Int32)).
@@ -330,9 +331,9 @@ pub struct AstNode {
 }
 ```
 
-The flat layout is not specific to the AST: **`carbide_tree`** provides it for any node type, and the syntax trees of `carbide_parser` use it too. Its `Tree<Item>` stores, next to each item, a `ChildCount` (how many of the nodes just before it are its children) and a `SubtreeSize` (the subtree is the run of that many nodes that ends at the node). A node stores no child handles. Because the nodes are in post-order, a node's last child is the node just before it, and each earlier child is the node just before the subtree of the child after it, so the children are found by walking back with `subtree_size`.
+The flat layout is not specific to the AST: **`carbide_tree`** provides it for any node type, and the syntax trees of `carbide_parser` use it too. It also has a `Forest<Item>`, any number of such trees one after the other, which `carbide_parser` uses for the top-level forms of a source text. Its `Tree<Item>` stores, next to each item, a `ChildCount` (how many of the nodes just before it are its children) and a `SubtreeSize` (the subtree is the run of that many nodes that ends at the node). A node stores no child handles. Because the nodes are in post-order, a node's last child is the node just before it, and each earlier child is the node just before the subtree of the child after it, so the children are found by walking back with `subtree_size`.
 
-An `AstBuilder` is given `NodeSpec`s (a type, a kind, and a child count) in post-order, and `finish` is the only place that turns them into a buffer. It hands them to a `TreeBuilder`, which checks that they form exactly one tree, and fills in the subtree sizes. So an `AstBuffer` is always a tree, with no cycles, no shared nodes, no dangling references, and no nodes that are not part of the tree. The size of a tree is bounded by a configurable **`NodeLimit`**, `u32::MAX` unless chosen otherwise (`AstBuilder::with_limit`, `SyntaxTree::parse_within`). A tree that would exceed its limit is an error, never a panic, and every buffer made from a limited buffer by extracting or replacing a subtree keeps its limit, so a genetic program can bound how large a candidate grows. The buffer has no depth limit: it is a flat vector, so dropping, cloning, comparing, and printing it never recurse, and passes over it are loops over the nodes (children come first, so a bottom-up pass is a forward loop).
+An `AstBuilder` is given `NodeSpec`s (a type, a kind, and a child count) in post-order, and `finish` is the only place that turns them into a buffer. It hands them to a `TreeBuilder`, which checks that they form exactly one tree, and fills in the subtree sizes. So an `AstBuffer` is always a tree, with no cycles, no shared nodes, no dangling references, and no nodes that are not part of the tree. The size of a tree is bounded by a configurable **`NodeLimit`**, `u32::MAX` unless chosen otherwise (`AstBuilder::with_limit`, `DefinitionTree::parse_within`). A tree that would exceed its limit is an error, never a panic, and every buffer made from a limited buffer by extracting or replacing a subtree keeps its limit, so a genetic program can bound how large a candidate grows. The buffer has no depth limit: it is a flat vector, so dropping, cloning, comparing, and printing it never recurse, and passes over it are loops over the nodes (children come first, so a bottom-up pass is a forward loop).
 
 Code outside the crate reaches a node only through a `NodeRef`, which borrows its buffer, so it cannot outlive the buffer, and a buffer refuses a `NodeRef` that belongs to another buffer. Extracting or replacing a subtree takes `&self` and returns a new buffer, built through the same validation, so an error or a later edit never leaves a reference dangling or the original changed.
 
@@ -485,7 +486,7 @@ At the VM execution layer, data values on the operand stack are represented by `
 ```rust
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
-    Unit,
+    Void,
     Bool(bool),
     Int(i64),
     UInt(u64),

@@ -91,6 +91,8 @@ format:
 lint:
     #!/usr/bin/env bash
     set -euo pipefail
+    # Without the tests first: their dev-dependencies enable `test-support`, whose accessors production code must not use.
+    cargo clippy --lib --bins -- -D warnings
     cargo clippy --lib --tests -- -D warnings
     # Catches `.as_ref().display()`/`.as_ref().to_string_lossy()`, including when rustfmt wraps the
     # chain across lines — a plain single-line grep would miss the wrapped form.

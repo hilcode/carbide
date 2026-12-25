@@ -24,12 +24,25 @@ version = "0.1.0"
 dependencies = [
  "carbide_tree",
  "carbide_types",
+ "smol_str",
  "thiserror",
 ]
 
 [[package]]
 name = "carbide_cli"
 version = "0.1.0"
+
+[[package]]
+name = "carbide_parser"
+version = "0.1.0"
+dependencies = [
+ "carbide_ast",
+ "carbide_tree",
+ "carbide_types",
+ "smallvec",
+ "smol_str",
+ "thiserror",
+]
 
 [[package]]
 name = "carbide_tree"
