@@ -5,5 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# smol_str.workspace = true
-# thiserror.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+unicode-ident.workspace = true
+unicode-normalization.workspace = true

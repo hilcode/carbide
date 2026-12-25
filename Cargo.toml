@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/carbide_types",
+    "crates/carbide_tree",
+    "crates/carbide_ast",
     "crates/carbide_cli",
 ]
 resolver = "2"
@@ -11,3 +13,10 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+carbide_tree = { path = "crates/carbide_tree" }
+carbide_types = { path = "crates/carbide_types" }
+smol_str = "0.3"
+smallvec = "1.13"
+thiserror = "2.0"
+unicode-ident = "1.0"
+unicode-normalization = "0.1"
