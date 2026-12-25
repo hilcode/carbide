@@ -1,10 +1,11 @@
-use carbide_types::{PrimitiveType, SmolStr, TypeId};
+use carbide_types::{PrimitiveType, TypeId};
+use smol_str::SmolStr;
 
 /// A literal of a primitive type. Floats compare as IEEE 754 floats, so a NaN literal is not equal to itself,
 /// and so neither is a buffer that contains one. That is intended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiteralValue {
-    Unit,
+    Void,
     Bool(bool),
     I8(i8),
     I16(i16),
@@ -26,7 +27,7 @@ impl LiteralValue {
     #[must_use]
     pub const fn primitive_type(&self) -> PrimitiveType {
         match self {
-            Self::Unit => PrimitiveType::Unit,
+            Self::Void => PrimitiveType::Void,
             Self::Bool(_) => PrimitiveType::Bool,
             Self::I8(_) => PrimitiveType::I8,
             Self::I16(_) => PrimitiveType::I16,
@@ -54,13 +55,13 @@ impl LiteralValue {
 #[cfg(test)]
 mod tests {
     use super::LiteralValue;
-    use carbide_types::SmolStr;
     use carbide_types::TypeId;
+    use smol_str::SmolStr;
 
     #[test]
     fn test_literal_value_type_ids() {
         let literals: Vec<(LiteralValue, TypeId)> = vec![
-            (LiteralValue::Unit, TypeId::UNIT),
+            (LiteralValue::Void, TypeId::VOID),
             (LiteralValue::Bool(true), TypeId::BOOL),
             (LiteralValue::I8(-8), TypeId::I8),
             (LiteralValue::I16(-16), TypeId::I16),

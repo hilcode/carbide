@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Test-only accessors on the types of this crate and of `carbide_types`, for the tests of crates that depend on it.
+test-support = ["carbide_types/test-support"]
+
 [dependencies]
 carbide_types.workspace = true
 carbide_tree.workspace = true
+smol_str.workspace = true
 thiserror.workspace = true

@@ -2,13 +2,17 @@
 //! is validated when it is made.
 
 mod error;
+mod keyword;
 mod kind;
 mod name;
 mod registry;
 mod type_id;
+mod word;
 
 pub use error::{NameError, TypeError};
+pub use keyword::Keyword;
 pub use kind::{EnumDef, FieldDef, NewTypeDef, PrimitiveType, StructDef, TypeKind, VariantDef};
-pub use name::{EnumName, FieldName, NameRule, NewTypeName, SmolStr, StructName, TypeName, VariantName};
+pub use name::{EnumName, FieldName, NameRule, NewTypeName, StructName, TypeName, VariantName};
 pub use registry::TypeRegistry;
 pub use type_id::TypeId;
+pub use word::SourceWord;
