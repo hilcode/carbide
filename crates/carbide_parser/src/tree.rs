@@ -3,7 +3,7 @@
 use crate::error::ParseError;
 use crate::error::ParseErrorKind;
 use crate::form::Form;
-use crate::form::Forms;
+use crate::form::FormList;
 use crate::span::Span;
 use crate::span::Spanned;
 use carbide_tree::ChildCount;
@@ -64,8 +64,9 @@ impl<'tree, Kind> SpannedNode<'tree, Kind> {
         self.0.is_leaf()
     }
 
-    /// The limit of the forest that this node is in.
-    pub(crate) fn limit(self) -> NodeLimit {
+    /// The most nodes that the forest or tree of this node may hold.
+    #[must_use]
+    pub fn limit(self) -> NodeLimit {
         self.0.limit()
     }
 
@@ -128,7 +129,7 @@ impl<Kind> SpannedForestBuilder<Kind> {
 pub(crate) struct Expansion<'forms, Kind> {
     kind: Kind,
     span: Span,
-    children: Forms<'forms>,
+    children: FormList<'forms>,
     /// Nodes that come after the node and its children, each having the one before it as its only child.
     wrappers: Vec<Spanned<Kind>>,
 }
@@ -141,10 +142,10 @@ impl<'forms, Kind> Expansion<'forms, Kind> {
 
     /// A node without children.
     pub(crate) fn leaf(kind: Kind, span: Span) -> Self {
-        Self::new(kind, span, Forms::new())
+        Self::new(kind, span, FormList::new())
     }
 
-    pub(crate) const fn new(kind: Kind, span: Span, children: Forms<'forms>) -> Self {
+    pub(crate) const fn new(kind: Kind, span: Span, children: FormList<'forms>) -> Self {
         Self {
             kind,
             span,

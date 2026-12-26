@@ -1,8 +1,6 @@
-use crate::error::TypeError;
-use crate::name::{EnumName, FieldName, NewTypeName, StructName, VariantName};
+use crate::name::{EnumName, FieldName, NewTypeName, StructName, TypeName, VariantName};
+use crate::part_list::{PartList, VacantPart};
 use crate::type_id::TypeId;
-use std::collections::HashSet;
-use std::hash::Hash;
 
 /// Defines `PrimitiveType` and everything else that is fixed per primitive type: its `TypeId` constant, which
 /// is its position in this list, and the name that source code uses for it.
@@ -55,17 +53,26 @@ define_primitive_types! {
     String => STRING, "String";
 }
 
-/// Questions about the names that one definition gives to its parts.
-struct PartNames;
-
-impl PartNames {
-    /// The first name that occurs a second time, if any does.
+impl PrimitiveType {
+    /// Whether this is an integer or floating-point type.
     #[must_use]
-    fn first_duplicate<'name, Name: Eq + Hash>(names: impl IntoIterator<Item = &'name Name>) -> Option<&'name Name> {
-        let mut seen: HashSet<&Name> = HashSet::new();
-        names.into_iter().find(|&name| !seen.insert(name))
+    pub const fn is_numeric(self) -> bool {
+        !matches!(self, Self::Void | Self::Bool | Self::Char | Self::String)
+    }
+
+    #[must_use]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
     }
 }
+
+/// Which field of its struct a field is. Only the struct's definition hands them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FieldIndex(u32);
+
+/// Which variant of its enum a variant is. Only the enum's definition hands them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VariantIndex(u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FieldDef {
@@ -97,17 +104,16 @@ pub struct StructDef {
 }
 
 impl StructDef {
-    /// # Errors
-    ///
-    /// If two fields have the same name.
-    pub fn new(name: StructName, fields: Vec<FieldDef>) -> Result<Self, TypeError> {
-        match PartNames::first_duplicate(fields.iter().map(FieldDef::name)).cloned() {
-            Some(field_name) => Err(TypeError::DuplicateFieldName {
-                struct_name: name,
-                field_name,
-            }),
-            None => Ok(Self { name, fields }),
+    /// The struct with all of `fields`, for tests, or `None` if two of them have the same name. A
+    /// `StructDefBuilder` takes them one at a time.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn new(name: StructName, fields: Vec<FieldDef>) -> Option<Self> {
+        let mut builder: StructDefBuilder = StructDefBuilder::new(name);
+        for field in fields {
+            builder.vacant_field(field.name)?.declare(field.type_id);
         }
+        Some(builder.finish())
     }
 
     #[must_use]
@@ -118,6 +124,55 @@ impl StructDef {
     #[must_use]
     pub const fn fields(&self) -> &[FieldDef] {
         self.fields.as_slice()
+    }
+
+    /// The field called `name`, if there is one, and which field it is.
+    #[must_use]
+    pub fn field(&self, name: &FieldName) -> Option<(FieldIndex, &FieldDef)> {
+        (0..)
+            .map(FieldIndex)
+            .zip(&self.fields)
+            .find(|(_, field): &(FieldIndex, &FieldDef)| field.name() == name)
+    }
+}
+
+/// Builds a `StructDef` one field at a time.
+#[derive(Debug)]
+pub struct StructDefBuilder {
+    name: StructName,
+    fields: PartList<FieldName, FieldDef>,
+}
+
+impl StructDefBuilder {
+    #[must_use]
+    pub fn new(name: StructName) -> Self {
+        Self {
+            name,
+            fields: PartList::default(),
+        }
+    }
+
+    /// The place for a field called `name`, or `None` if there is a field of that name already.
+    pub fn vacant_field(&mut self, name: FieldName) -> Option<VacantField<'_>> {
+        self.fields.vacant(name).map(VacantField)
+    }
+
+    #[must_use]
+    pub fn finish(self) -> StructDef {
+        StructDef {
+            name: self.name,
+            fields: self.fields.finish(),
+        }
+    }
+}
+
+/// A field whose name is free, and whose type is still to be given.
+#[derive(Debug)]
+pub struct VacantField<'builder>(VacantPart<'builder, FieldName, FieldDef>);
+
+impl VacantField<'_> {
+    pub fn declare(self, type_id: TypeId) {
+        self.0.fill(|name: FieldName| FieldDef::new(name, type_id));
     }
 }
 
@@ -175,20 +230,16 @@ pub struct EnumDef {
 }
 
 impl EnumDef {
-    /// # Errors
-    ///
-    /// If there are no variants, or if two variants have the same name.
-    pub fn new(name: EnumName, variants: Vec<VariantDef>) -> Result<Self, TypeError> {
-        if variants.is_empty() {
-            return Err(TypeError::NoVariants(name));
+    /// The enum with all of `variants`, for tests, or `None` if there are none or two of them have the same name.
+    /// An `EnumDefBuilder` takes them one at a time.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn new(name: EnumName, variants: Vec<VariantDef>) -> Option<Self> {
+        let mut builder: EnumDefBuilder = EnumDefBuilder::new(name);
+        for variant in variants {
+            builder.vacant_variant(variant.name)?.declare(variant.payload_types);
         }
-        match PartNames::first_duplicate(variants.iter().map(VariantDef::name)).cloned() {
-            Some(variant_name) => Err(TypeError::DuplicateVariantName {
-                enum_name: name,
-                variant_name,
-            }),
-            None => Ok(Self { name, variants }),
-        }
+        builder.finish()
     }
 
     #[must_use]
@@ -199,6 +250,62 @@ impl EnumDef {
     #[must_use]
     pub const fn variants(&self) -> &[VariantDef] {
         self.variants.as_slice()
+    }
+
+    /// The variants in order, each with which variant it is.
+    pub fn indexed_variants(&self) -> impl Iterator<Item = (VariantIndex, &VariantDef)> {
+        (0..).map(VariantIndex).zip(&self.variants)
+    }
+
+    /// The variant called `name`, if there is one, and which variant it is.
+    #[must_use]
+    pub fn variant(&self, name: &VariantName) -> Option<(VariantIndex, &VariantDef)> {
+        self.indexed_variants()
+            .find(|(_, variant): &(VariantIndex, &VariantDef)| variant.name() == name)
+    }
+}
+
+/// Builds an `EnumDef` one variant at a time.
+#[derive(Debug)]
+pub struct EnumDefBuilder {
+    name: EnumName,
+    variants: PartList<VariantName, VariantDef>,
+}
+
+impl EnumDefBuilder {
+    #[must_use]
+    pub fn new(name: EnumName) -> Self {
+        Self {
+            name,
+            variants: PartList::default(),
+        }
+    }
+
+    /// The place for a variant called `name`, or `None` if there is a variant of that name already.
+    pub fn vacant_variant(&mut self, name: VariantName) -> Option<VacantVariant<'_>> {
+        self.variants.vacant(name).map(VacantVariant)
+    }
+
+    /// The enum, or `None` if it has no variants.
+    #[must_use]
+    pub fn finish(self) -> Option<EnumDef> {
+        if self.variants.is_empty() {
+            return None;
+        }
+        Some(EnumDef {
+            name: self.name,
+            variants: self.variants.finish(),
+        })
+    }
+}
+
+/// A variant whose name is free, and whose payload is still to be given.
+#[derive(Debug)]
+pub struct VacantVariant<'builder>(VacantPart<'builder, VariantName, VariantDef>);
+
+impl VacantVariant<'_> {
+    pub fn declare(self, payload_types: Vec<TypeId>) {
+        self.0.fill(|name: VariantName| VariantDef::new(name, payload_types));
     }
 }
 
@@ -211,9 +318,25 @@ pub enum TypeKind {
     Enum(EnumDef),
 }
 
+impl TypeKind {
+    /// How source text writes the type.
+    #[must_use]
+    pub fn name(&self) -> TypeName {
+        match self {
+            Self::Primitive(primitive_type) => {
+                TypeName::new(primitive_type.name()).expect("primitive type names are valid")
+            }
+            Self::NewType(definition) => TypeName::from(definition.name()),
+            Self::Struct(definition) => TypeName::from(definition.name()),
+            Self::Enum(definition) => TypeName::from(definition.name()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn test_primitive_types_are_numbered_in_order_with_distinct_names() {
@@ -227,6 +350,94 @@ mod tests {
             .map(|primitive_type| primitive_type.name())
             .collect();
         assert_eq!(names.len(), PrimitiveType::ALL.len());
+    }
+
+    #[test]
+    fn test_primitive_classification() {
+        let numeric: usize = PrimitiveType::ALL
+            .iter()
+            .filter(|primitive_type| primitive_type.is_numeric())
+            .count();
+        assert_eq!(numeric, 12);
+        assert!(PrimitiveType::F32.is_float() && PrimitiveType::F64.is_float());
+        assert!(!PrimitiveType::I32.is_float() && !PrimitiveType::Char.is_float());
+    }
+
+    #[test]
+    fn test_fields_and_variants_are_found_by_name() {
+        let field: fn(&str) -> FieldDef = |name: &str| FieldDef::new(FieldName::new(name).unwrap(), TypeId::F64);
+        let point: StructDef = StructDef::new(StructName::new("Point").unwrap(), vec![field("x"), field("y")]).unwrap();
+        assert_eq!(
+            point.field(&FieldName::new("y").unwrap()),
+            Some((FieldIndex(1), &field("y")))
+        );
+        assert_eq!(point.field(&FieldName::new("z").unwrap()), None);
+
+        let variant: fn(&str) -> VariantDef = |name: &str| VariantDef::new(VariantName::new(name).unwrap(), Vec::new());
+        let color: EnumDef =
+            EnumDef::new(EnumName::new("Color").unwrap(), vec![variant("Red"), variant("Green")]).unwrap();
+        assert_eq!(
+            color.variant(&VariantName::new("Green").unwrap()),
+            Some((VariantIndex(1), &variant("Green")))
+        );
+        assert_eq!(color.variant(&VariantName::new("Blue").unwrap()), None);
+        assert_eq!(color.indexed_variants().count(), 2);
+    }
+
+    #[test]
+    fn test_builders_add_only_what_is_declared_under_a_free_name() {
+        let name: fn(&str) -> FieldName = |name: &str| FieldName::new(name).unwrap();
+        let mut point: StructDefBuilder = StructDefBuilder::new(StructName::new("Point").unwrap());
+        // A vacant field that is dropped leaves its name free.
+        assert!(point.vacant_field(name("x")).is_some());
+        point.vacant_field(name("x")).unwrap().declare(TypeId::F64);
+        assert!(point.vacant_field(name("x")).is_none());
+        point.vacant_field(name("y")).unwrap().declare(TypeId::I32);
+        assert_eq!(
+            point.finish().fields(),
+            [
+                FieldDef::new(name("x"), TypeId::F64),
+                FieldDef::new(name("y"), TypeId::I32)
+            ]
+        );
+
+        let color: EnumName = EnumName::new("Color").unwrap();
+        let red: VariantName = VariantName::new("Red").unwrap();
+        let mut builder: EnumDefBuilder = EnumDefBuilder::new(color.clone());
+        assert!(builder.vacant_variant(red.clone()).is_some());
+        assert_eq!(builder.finish(), None);
+        let mut builder: EnumDefBuilder = EnumDefBuilder::new(color);
+        builder.vacant_variant(red.clone()).unwrap().declare(Vec::new());
+        assert!(builder.vacant_variant(red).is_none());
+        assert_eq!(builder.finish().unwrap().variants().len(), 1);
+    }
+
+    #[test]
+    fn test_every_kind_of_type_has_its_name() {
+        let kinds: [(TypeKind, &str); 4] = [
+            (TypeKind::Primitive(PrimitiveType::I32), "Int32"),
+            (
+                TypeKind::NewType(NewTypeDef::new(NewTypeName::new("Uuid").unwrap(), TypeId::STRING)),
+                "Uuid",
+            ),
+            (
+                TypeKind::Struct(StructDef::new(StructName::new("Point").unwrap(), Vec::new()).unwrap()),
+                "Point",
+            ),
+            (
+                TypeKind::Enum(
+                    EnumDef::new(
+                        EnumName::new("One").unwrap(),
+                        vec![VariantDef::new(VariantName::new("Only").unwrap(), Vec::new())],
+                    )
+                    .unwrap(),
+                ),
+                "One",
+            ),
+        ];
+        for (kind, name) in kinds {
+            assert_eq!(kind.name(), TypeName::new(name).unwrap());
+        }
     }
 
     #[test]
@@ -279,34 +490,17 @@ mod tests {
 
     #[test]
     fn test_enum_without_variants_is_rejected() {
-        let name: EnumName = EnumName::new("Never").unwrap();
-        assert_eq!(EnumDef::new(name.clone(), Vec::new()), Err(TypeError::NoVariants(name)));
+        assert_eq!(EnumDef::new(EnumName::new("Never").unwrap(), Vec::new()), None);
     }
 
     #[test]
     fn test_duplicate_field_and_variant_names_are_rejected() {
         let field: fn(&str) -> FieldDef = |name: &str| FieldDef::new(FieldName::new(name).unwrap(), TypeId::F64);
-        assert_eq!(
-            StructDef::new(
-                StructName::new("Point").unwrap(),
-                vec![field("x"), field("y"), field("x")]
-            ),
-            Err(TypeError::DuplicateFieldName {
-                struct_name: StructName::new("Point").unwrap(),
-                field_name: FieldName::new("x").unwrap(),
-            })
-        );
+        let fields: Vec<FieldDef> = vec![field("x"), field("y"), field("x")];
+        assert_eq!(StructDef::new(StructName::new("Point").unwrap(), fields), None);
 
         let variant: fn(&str) -> VariantDef = |name: &str| VariantDef::new(VariantName::new(name).unwrap(), Vec::new());
-        assert_eq!(
-            EnumDef::new(
-                EnumName::new("Color").unwrap(),
-                vec![variant("Red"), variant("Green"), variant("Green")]
-            ),
-            Err(TypeError::DuplicateVariantName {
-                enum_name: EnumName::new("Color").unwrap(),
-                variant_name: VariantName::new("Green").unwrap(),
-            })
-        );
+        let variants: Vec<VariantDef> = vec![variant("Red"), variant("Green"), variant("Red")];
+        assert_eq!(EnumDef::new(EnumName::new("Color").unwrap(), variants), None);
     }
 }

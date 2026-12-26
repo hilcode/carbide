@@ -42,7 +42,8 @@ pub struct QualifiedVariant {
 }
 
 impl QualifiedVariant {
-    pub(crate) const fn new(enum_name: EnumName, variant_name: VariantName) -> Self {
+    #[must_use]
+    pub const fn new(enum_name: EnumName, variant_name: VariantName) -> Self {
         Self {
             enum_name,
             variant_name,

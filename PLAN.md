@@ -59,8 +59,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Calls name a `Callee`: a function of the module or a `Builtin`, the closed set of functions that the VM implements directly (the operators among them).
   - Field access resolution: the instance must be a struct that has the named field.
   - Rejection of recursion: a function can only call the functions defined before it (recursion support comes later).
-  - Exhaustiveness checking of `match`.
-- **To consider**: the number of children of a syntax tree node is only a convention of its `ExpressionKind` (`If` has three, `Let` one for each binding and then the body, `Match` the scrutinee and then one for each arm), so the checker has to index or zip `children()` itself. Accessors that pair each binding with its value and each arm with its body may be worth adding.
+  - Exhaustiveness checking of `match`, and rejection of unreachable arms.
 - **Expected Outcomes**:
   - Every `AstNode` in a checked `Module` carries a correct `TypeId`.
   - Ill-typed programs are rejected with descriptive errors with source locations.
@@ -167,6 +166,8 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Restricted operator & terminal set filtering (`allow-operators`, `allow-terminals`) for domain-constrained seeding and mutation (e.g. `and`, `or`, `xor`, `not` and boolean inputs).
   - Ephemeral Random Constants (ERCs) and Gaussian noise perturbation.
   - Gas limit step counter (`gas_remaining -= 1`) and `VmError::GasExhausted` in `carbide_vm`.
+  - A setting that decides whether unreachable `match` arms are an error. The checker rejects them, which may be too strict for genetic programming, where crossover and mutation can make an arm unreachable.
+  - Investigating how long `match` checking takes for enums with many variants. Its time grows with the square of the number of arms, because each arm is checked against a copy of the rows before it, and `EnumDef::variant` finds each variant by a linear search. Measure it before changing either; this matters only if generated enums can have thousands of variants.
   - Soft parsimony pressure ($\lambda \times \text{node\_count}$) and Adaptive Dynamic Gas Scaling ($2.0 \times \text{MedianGas}$).
 - **Expected Outcomes**:
   - 100% syntactically and semantically valid offspring produced across all crossover/mutation operations.
@@ -203,6 +204,9 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 ## To Consider Later
 
 - **Recursion** (DESIGN.md §3.7).
+- **Operators on user-defined types**: the built-in functions accept only primitive types, so the operands of a new-type, struct, or enum must be taken apart with `match` first. Decide how operators work on custom types, together with how user code compares them (DESIGN.md §3.7).
+- **Accessors for the parts of syntax nodes**: the number of children of a syntax tree node is only a convention of its `ExpressionKind` (`If` has three, `Let` one for each binding and then the body, `Match` the scrutinee and then one for each arm), so the checker indexes and zips `children()` itself. Accessors that pair each binding with its value and each arm with its body may be worth adding.
+- **A work budget for `match` checking**: the time to check that a `match` is exhaustive and has no unreachable arm can grow exponentially with its size, so a contrived program can keep the checker busy for minutes. A budget that rejects such a `match` as too complex would bound this, but would also change which programs are valid.
 - **Printing large sets and maps**: `ValuePrinter` writes a set or map as nested `insert` forms and rebuilds the whole string for every element, so printing is quadratic in the size of the collection. Writing the opening `(insert ` forms first would make it linear.
 - **Key lookups without cloning**: `get`, `contains`, and `remove` on a map or set clone the key into an `OrderedValue` before looking it up. Borrowed lookup would avoid that, if profiling shows it matters.
 - **Recursive types through collections** (DESIGN.md §3.8): `(struct Node (children (List Node)))` is rejected today.

@@ -29,6 +29,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide_checker"
+version = "0.1.0"
+dependencies = [
+ "carbide_ast",
+ "carbide_parser",
+ "carbide_types",
+ "thiserror",
+]
+
+[[package]]
 name = "carbide_cli"
 version = "0.1.0"
 

@@ -1,0 +1,15 @@
+[package]
+name = "carbide_checker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+carbide_types.workspace = true
+carbide_ast.workspace = true
+carbide_parser.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+carbide_ast = { workspace = true, features = ["test-support"] }
+carbide_types = { workspace = true, features = ["test-support"] }

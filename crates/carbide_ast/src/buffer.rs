@@ -1,15 +1,15 @@
+use crate::deferred::DeferredTreeBuilder;
 use crate::error::AstError;
 use crate::node::{AstNode, NodeSpec};
 use crate::node_ref::NodeRef;
-use carbide_tree::{ChildCount, NodeLimit, Tree, TreeBuilder, TreeError};
+use carbide_tree::{ChildCount, NodeLimit, Tree, TreeError, TreeNode};
 use carbide_types::TypeId;
 
 /// Builds an `AstBuffer` from nodes given in post-order: every node comes after its children, so the last
 /// node is the root. A node that cannot be added is reported by `finish`, and the nodes after it are ignored.
 #[derive(Debug)]
 pub struct AstBuilder {
-    /// The nodes so far, or why the first one that could not be added was refused.
-    tree_builder: Result<TreeBuilder<AstNode>, TreeError>,
+    tree_builder: DeferredTreeBuilder<AstNode>,
 }
 
 impl Default for AstBuilder {
@@ -29,18 +29,14 @@ impl AstBuilder {
     #[must_use]
     pub fn with_limit(limit: NodeLimit) -> Self {
         Self {
-            tree_builder: Ok(TreeBuilder::new(limit)),
+            tree_builder: DeferredTreeBuilder::new(limit),
         }
     }
 
     #[must_use]
     pub fn push(mut self, spec: NodeSpec) -> Self {
-        if let Ok(tree_builder) = &mut self.tree_builder {
-            let (node, child_count): (AstNode, ChildCount) = spec.into_parts();
-            if let Err(error) = tree_builder.push(node, child_count) {
-                self.tree_builder = Err(error);
-            }
-        }
+        let (node, child_count): (AstNode, ChildCount) = spec.into_parts();
+        self.tree_builder.push(node, child_count);
         self
     }
 
@@ -51,9 +47,7 @@ impl AstBuilder {
     /// If a node has more children than there are earlier nodes without a parent, if a node other than the last
     /// has no parent, if there are no nodes, or if there are more than the limit allows.
     pub fn finish(self) -> Result<AstBuffer, AstError> {
-        Ok(AstBuffer {
-            tree: self.tree_builder?.finish_tree()?,
-        })
+        AstBuffer::within_limit(self.tree_builder.finish()?)
     }
 }
 
@@ -109,11 +103,24 @@ impl AstBuffer {
                 found,
             });
         }
-        Ok(Self {
-            tree: self
-                .tree
+        Self::within_limit(
+            self.tree
                 .with_subtree_replaced(target.into_tree_node(), &replacement.tree)?,
-        })
+        )
+    }
+
+    /// The buffer of `tree`, unless it has more nodes than its limit allows, counting those of its patterns, which
+    /// are not nodes of the tree itself.
+    fn within_limit(tree: Tree<AstNode>) -> Result<Self, AstError> {
+        let node_count: usize = tree
+            .nodes()
+            .map(|node: TreeNode<'_, AstNode>| node.item().node_count())
+            .sum();
+        if tree.limit().allows(node_count) {
+            Ok(Self { tree })
+        } else {
+            Err(TreeError::TooManyNodes.into())
+        }
     }
 }
 
@@ -123,6 +130,8 @@ mod tests {
     use crate::callee::Builtin;
     use crate::kind::NodeKind;
     use crate::literal::LiteralValue;
+    use crate::name::VariableName;
+    use crate::pattern::{MatchPattern, MatchPatternBuilder, MatchPatternSpec};
 
     impl NodeSpec {
         fn f64_literal(value: f64) -> Self {
@@ -261,6 +270,35 @@ mod tests {
         );
         assert_eq!(limited.extract_subtree(leaf_node).unwrap().limit(), NodeLimit::new(3));
         assert_eq!(AstBuffer::single_leaf(1.0).limit(), NodeLimit::MAXIMUM);
+    }
+
+    #[test]
+    fn test_limit_counts_the_nodes_of_patterns() {
+        // Three nodes in the tree, and one in the pattern.
+        let matching: fn(NodeLimit) -> Result<AstBuffer, AstError> = |limit: NodeLimit| {
+            let pattern: MatchPattern = MatchPatternBuilder::new()
+                .push(MatchPatternSpec::binding(VariableName::new("x").unwrap(), TypeId::F64))
+                .finish()
+                .unwrap();
+            AstBuilder::with_limit(limit)
+                .push(NodeSpec::f64_literal(1.0))
+                .push(NodeSpec::f64_literal(2.0))
+                .push(NodeSpec::match_arms(vec![pattern], TypeId::F64).unwrap())
+                .finish()
+        };
+        assert_eq!(
+            matching(NodeLimit::new(3)),
+            Err(AstError::Tree(TreeError::TooManyNodes))
+        );
+        let exact: AstBuffer = matching(NodeLimit::new(4)).unwrap();
+        let scrutinee: NodeRef<'_> = exact.root().children().next().unwrap();
+        assert_eq!(
+            exact.with_subtree_replaced(scrutinee, &AstBuffer::sum()),
+            Err(AstError::Tree(TreeError::TooManyNodes))
+        );
+        assert!(exact
+            .with_subtree_replaced(scrutinee, &AstBuffer::single_leaf(3.0))
+            .is_ok());
     }
 
     #[test]

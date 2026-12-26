@@ -2,8 +2,9 @@ use crate::callee::{Builtin, Callee};
 use crate::kind::NodeKind;
 use crate::literal::LiteralValue;
 use crate::name::{FunctionName, VariableName};
+use crate::pattern::{ConstructorKind, MatchPattern};
 use carbide_tree::ChildCount;
-use carbide_types::TypeId;
+use carbide_types::{FieldIndex, TypeId};
 
 /// What a caller says about a node. Where the node sits in the tree follows from the order in which an
 /// `AstBuilder` is given its nodes, so a spec has no position and no size.
@@ -40,7 +41,7 @@ impl NodeSpec {
         Self {
             type_id: return_type_id,
             kind: NodeKind::Call(Callee::Builtin(builtin)),
-            child_count: builtin.arity(),
+            child_count: builtin.arity().child_count(),
         }
     }
 
@@ -55,6 +56,63 @@ impl NodeSpec {
             kind: NodeKind::Call(Callee::Function(function_name)),
             child_count: argument_count,
         }
+    }
+
+    /// A `let` of one variable, whose type is that of its body.
+    #[must_use]
+    pub const fn local_let(variable_name: VariableName, body_type_id: TypeId) -> Self {
+        Self {
+            type_id: body_type_id,
+            kind: NodeKind::Let(variable_name),
+            child_count: ChildCount::TWO,
+        }
+    }
+
+    #[must_use]
+    pub const fn conditional(type_id: TypeId) -> Self {
+        Self {
+            type_id,
+            kind: NodeKind::If,
+            child_count: ChildCount::new(3),
+        }
+    }
+
+    /// A value of the type `type_id`, built by one of its constructors.
+    #[must_use]
+    pub const fn construct(constructor_kind: ConstructorKind, type_id: TypeId, part_count: ChildCount) -> Self {
+        Self {
+            type_id,
+            kind: NodeKind::Construct(constructor_kind),
+            child_count: part_count,
+        }
+    }
+
+    #[must_use]
+    pub const fn field_access(field_index: FieldIndex, field_type_id: TypeId) -> Self {
+        Self {
+            type_id: field_type_id,
+            kind: NodeKind::FieldAccess(field_index),
+            child_count: ChildCount::ONE,
+        }
+    }
+
+    /// A `match` with one arm for each pattern, or `None` if there are no patterns.
+    ///
+    /// # Panics
+    ///
+    /// If there are 2^32 - 1 patterns or more.
+    #[must_use]
+    pub fn match_arms(patterns: Vec<MatchPattern>, type_id: TypeId) -> Option<Self> {
+        if patterns.is_empty() {
+            return None;
+        }
+        // The scrutinee, and then one body for each arm.
+        let child_count: ChildCount = ChildCount::of(patterns.len() + 1);
+        Some(Self {
+            type_id,
+            kind: NodeKind::Match(patterns),
+            child_count,
+        })
     }
 
     /// The node, and how many children it has.
@@ -91,11 +149,20 @@ impl AstNode {
     pub(crate) const fn kind(&self) -> &NodeKind {
         &self.kind
     }
+
+    /// How many nodes this one counts as towards a `NodeLimit`: itself, and those of its patterns.
+    pub(crate) fn node_count(&self) -> usize {
+        match &self.kind {
+            NodeKind::Match(patterns) => 1 + patterns.iter().map(MatchPattern::node_count).sum::<usize>(),
+            _ => 1,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pattern::{MatchPatternBuilder, MatchPatternSpec};
 
     #[test]
     fn test_variable_spec_is_a_leaf_of_the_given_type() {
@@ -114,6 +181,26 @@ mod tests {
         );
         assert_eq!(
             NodeSpec::builtin_call(Builtin::Add, TypeId::F64).child_count(),
+            ChildCount::TWO
+        );
+    }
+
+    #[test]
+    fn test_child_counts_follow_the_kind_of_node() {
+        let name: VariableName = VariableName::new("x").unwrap();
+        assert_eq!(NodeSpec::local_let(name, TypeId::F64).child_count(), ChildCount::TWO);
+        assert_eq!(NodeSpec::conditional(TypeId::F64).child_count(), ChildCount::new(3));
+        assert_eq!(
+            NodeSpec::construct(ConstructorKind::Struct, TypeId::F64, ChildCount::new(4)).child_count(),
+            ChildCount::new(4)
+        );
+        assert_eq!(NodeSpec::match_arms(Vec::new(), TypeId::F64), None);
+        let pattern: MatchPattern = MatchPatternBuilder::new()
+            .push(MatchPatternSpec::binding(VariableName::new("y").unwrap(), TypeId::F64))
+            .finish()
+            .unwrap();
+        assert_eq!(
+            NodeSpec::match_arms(vec![pattern], TypeId::F64).unwrap().child_count(),
             ChildCount::TWO
         );
     }

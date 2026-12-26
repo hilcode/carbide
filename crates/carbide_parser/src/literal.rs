@@ -18,7 +18,7 @@ enum NumberShape {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct NumberParts<'word> {
+struct SplitNumber<'word> {
     radix: u32,
     shape: NumberShape,
     /// The sign and digits, without radix prefix or `_` separators, as Rust's parsers expect.
@@ -26,7 +26,7 @@ struct NumberParts<'word> {
     suffix: &'word str,
 }
 
-impl<'word> NumberParts<'word> {
+impl<'word> SplitNumber<'word> {
     /// Removes a `0b`, `0o`, or `0x` prefix, returning the base of the digits that follow.
     fn split_radix(unsigned: &str) -> (u32, &str) {
         [("0b", 2), ("0o", 8), ("0x", 16)]
@@ -104,7 +104,7 @@ impl NumberLiteral {
     }
 
     pub(crate) fn parse(word: &str) -> Result<LiteralValue, ParseErrorKind> {
-        let parts: NumberParts<'_> = NumberParts::split(word).ok_or_else(|| ParseErrorKind::malformed_number(word))?;
+        let parts: SplitNumber<'_> = SplitNumber::split(word).ok_or_else(|| ParseErrorKind::malformed_number(word))?;
         let literal: Option<LiteralValue> = match parts.suffix {
             "" => return Err(ParseErrorKind::MissingNumberSuffix(SmolStr::new(word))),
             "f32" if parts.radix == DECIMAL => parts.float::<f32>().map(LiteralValue::F32),

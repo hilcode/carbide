@@ -124,9 +124,9 @@ mod tests {
         }
     }
 
-    struct ItemNames;
+    struct ItemNameList;
 
-    impl ItemNames {
+    impl ItemNameList {
         fn of(nodes: &[TreeNode<'_, &'static str>]) -> Vec<&'static str> {
             nodes.iter().map(|node: &TreeNode<'_, &str>| *node.item()).collect()
         }
@@ -165,11 +165,11 @@ mod tests {
     fn test_children_come_in_order_at_every_level() {
         let product: Tree<&str> = Tree::product_of_sum();
         let children: Vec<TreeNode<'_, &str>> = product.root().child_list();
-        assert_eq!(ItemNames::of(&children), ["sum", "c"]);
-        assert_eq!(ItemNames::of(&children[0].child_list()), ["a", "b"]);
+        assert_eq!(ItemNameList::of(&children), ["sum", "c"]);
+        assert_eq!(ItemNameList::of(&children[0].child_list()), ["a", "b"]);
         assert!(children[1].is_leaf());
         assert_eq!(
-            ItemNames::of(&product.nodes().collect::<Vec<_>>()),
+            ItemNameList::of(&product.nodes().collect::<Vec<_>>()),
             ["a", "b", "sum", "c", "product"]
         );
     }
@@ -225,7 +225,7 @@ mod tests {
             })
         );
         builder.push("wrap", ChildCount::ONE).unwrap();
-        assert_eq!(ItemNames::of(&[builder.finish_tree().unwrap().root()]), ["wrap"]);
+        assert_eq!(ItemNameList::of(&[builder.finish_tree().unwrap().root()]), ["wrap"]);
     }
 
     #[test]
@@ -235,7 +235,7 @@ mod tests {
             builder.push(name, ChildCount::NONE).unwrap();
         }
         assert_eq!(builder.push("d", ChildCount::NONE), Err(TreeError::TooManyNodes));
-        assert_eq!(ItemNames::of(&builder.finish_forest().roots()), ["a", "b", "c"]);
+        assert_eq!(ItemNameList::of(&builder.finish_forest().roots()), ["a", "b", "c"]);
     }
 
     #[test]

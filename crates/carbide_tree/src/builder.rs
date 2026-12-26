@@ -42,7 +42,7 @@ impl<Item> TreeBuilder<Item> {
     ///
     /// If there are fewer of those or if the limit does not allow another node. Nothing is added then.
     pub fn push(&mut self, item: Item, child_count: ChildCount) -> Result<(), TreeError> {
-        if !self.limit.allows_another_after(self.nodes.len()) {
+        if !self.limit.allows_another_after(self.nodes.entry_count()) {
             return Err(TreeError::TooManyNodes);
         }
         let position: NodePosition = self.nodes.next_position();

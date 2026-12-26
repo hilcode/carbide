@@ -127,6 +127,12 @@ macro_rules! define_name {
             }
         }
 
+        impl PartialEq<str> for $name {
+            fn eq(&self, other: &str) -> bool {
+                self.0 == other
+            }
+        }
+
         // For tests, including those of other crates, where `cfg(test)` is off for a dependency. The `test-support`
         // feature here is that of the crate that expands this macro, so that crate has to declare it, and to enable
         // the same feature of its own dependencies if their tests need those accessors too.
@@ -181,6 +187,8 @@ mod tests {
         assert_ne!(name, ExampleName::new("Point3D").unwrap());
         assert_eq!(name.as_str(), "Point2D");
         assert_eq!(format!("{name}"), "Point2D");
+        assert!(name == *"Point2D");
+        assert!(name != *"Point3D");
         assert_eq!(ExampleName::new(""), Err(NameError::Empty));
     }
 

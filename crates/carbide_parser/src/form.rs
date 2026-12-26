@@ -31,7 +31,7 @@ pub(crate) enum FormKind {
 pub(crate) type FormForest = SpannedForest<FormKind>;
 pub(crate) type Form<'forms> = SpannedNode<'forms, FormKind>;
 /// The forms inside a list.
-pub(crate) type Forms<'forms> = SmallVec<[Form<'forms>; 4]>;
+pub(crate) type FormList<'forms> = SmallVec<[Form<'forms>; 4]>;
 
 impl Form<'_> {
     pub(crate) fn description(self) -> FormDescription {
@@ -68,13 +68,16 @@ impl<'forms> Form<'forms> {
     }
 
     /// The first item of a list and the items after it, or `None` if this is not a list or is `()`.
-    pub(crate) fn split_head(self) -> Option<(Self, Forms<'forms>)> {
-        let mut children = self.children();
-        let head: Self = children.next()?;
-        Some((head, children.collect()))
+    pub(crate) fn split_head(self) -> Option<(Self, FormList<'forms>)> {
+        let mut items: FormList<'forms> = self.children().collect();
+        if items.is_empty() {
+            return None;
+        }
+        let head: Self = items.remove(0);
+        Some((head, items))
     }
 
-    pub(crate) fn list_items(self, usage: FormUsage) -> Result<Forms<'forms>, ParseError> {
+    pub(crate) fn list_items(self, usage: FormUsage) -> Result<FormList<'forms>, ParseError> {
         match self.kind() {
             FormKind::List => Ok(self.children().collect()),
             _ => Err(self.malformed(usage)),
@@ -168,7 +171,7 @@ mod tests {
     use super::Form;
     use super::FormForest;
     use super::FormKind;
-    use super::Forms;
+    use super::FormList;
     use crate::error::FormDescription;
     use crate::error::ParseError;
     use crate::error::ParseErrorKind;
@@ -236,7 +239,7 @@ mod tests {
     fn test_nested_lists_keep_their_items() {
         let forest: FormForest = FormForest::read("(a (b c) ((d)) e)").unwrap();
         let roots: Vec<Form<'_>> = forest.roots();
-        let items: Forms<'_> = roots[0].children().collect();
+        let items: FormList<'_> = roots[0].children().collect();
         assert_eq!(items.len(), 4);
         assert_eq!(items[1].children().len(), 2);
         assert!(matches!(items[3].kind(), FormKind::Atom(Atom::Symbol(_))));

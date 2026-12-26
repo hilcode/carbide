@@ -29,14 +29,19 @@ impl RegistryState {
         state
     }
 
+    fn require_free_name(&self, type_name: &TypeName) -> Result<(), TypeError> {
+        if self.named_types.contains_key(type_name) {
+            return Err(TypeError::TypeNameAlreadyRegistered(type_name.clone()));
+        }
+        Ok(())
+    }
+
     /// Registers a named type. Fails, leaving the registry unchanged, if the name is taken.
     ///
     /// A type can only refer to types that already exist, because only the registry creates
     /// `TypeId`s. A type can therefore never contain itself.
     fn insert_named_type(&mut self, type_name: TypeName, type_kind: TypeKind) -> Result<TypeId, TypeError> {
-        if self.named_types.contains_key(&type_name) {
-            return Err(TypeError::TypeNameAlreadyRegistered(type_name));
-        }
+        self.require_free_name(&type_name)?;
         let assigned_type_id: TypeId = self.types.push(type_kind);
         self.named_types.insert(type_name, assigned_type_id);
         Ok(assigned_type_id)
@@ -94,6 +99,15 @@ impl TypeRegistry {
             .insert_named_type(enum_name, TypeKind::Enum(enum_definition))
     }
 
+    /// Tells whether a type could be registered under `name`, before there is a definition to register.
+    ///
+    /// # Errors
+    ///
+    /// If a type with this name is already registered.
+    pub fn require_free_name(&self, name: &TypeName) -> Result<(), TypeError> {
+        self.read().require_free_name(name)
+    }
+
     #[must_use]
     pub fn find_type_id(&self, name: &TypeName) -> Option<TypeId> {
         self.read().named_types.get(name).copied()
@@ -120,6 +134,20 @@ mod tests {
     use std::sync::Barrier;
     use std::thread::spawn;
     use std::thread::JoinHandle;
+
+    #[test]
+    fn test_a_name_is_free_until_it_is_registered() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let name: TypeName = TypeName::new("Uuid").unwrap();
+        assert_eq!(registry.require_free_name(&name), Ok(()));
+        registry
+            .register_new_type(NewTypeDef::new(NewTypeName::new("Uuid").unwrap(), TypeId::STRING))
+            .unwrap();
+        assert_eq!(
+            registry.require_free_name(&name),
+            Err(TypeError::TypeNameAlreadyRegistered(name))
+        );
+    }
 
     #[test]
     fn test_primitive_initialization() {

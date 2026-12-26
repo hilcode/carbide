@@ -6,7 +6,7 @@ use crate::error::ParseError;
 use crate::form::Form;
 use crate::form::FormForest;
 use crate::form::FormKind;
-use crate::form::Forms;
+use crate::form::FormList;
 use crate::lexer::Atom;
 use crate::lexer::FieldChain;
 use crate::span::SourcePosition;
@@ -72,7 +72,7 @@ impl DefinitionTree {
 
 impl Definition {
     fn parse(form: Form<'_>) -> Result<Spanned<Self>, ParseError> {
-        let Some((head, operands)): Option<(Form<'_>, Forms<'_>)> = form.split_head() else {
+        let Some((head, operands)): Option<(Form<'_>, FormList<'_>)> = form.split_head() else {
             return Err(form.unexpected(ExpectedForm::Definition));
         };
         let definition: Self = match head.keyword() {
@@ -138,7 +138,7 @@ impl EnumDeclaration {
 
 impl VariantDeclaration {
     fn parse(form: Form<'_>) -> Result<Spanned<Self>, ParseError> {
-        let Some((name, payload_types)): Option<(Form<'_>, Forms<'_>)> = form.split_head() else {
+        let Some((name, payload_types)): Option<(Form<'_>, FormList<'_>)> = form.split_head() else {
             return Err(form.malformed(FormUsage::Variant));
         };
         let name: Spanned<VariantName> = name.name(ExpectedForm::VariantName)?;
@@ -221,7 +221,7 @@ impl ExpressionKind {
     fn expand_list<'forms>(
         form: Form<'forms>,
         head: Form<'forms>,
-        operands: Forms<'forms>,
+        operands: FormList<'forms>,
     ) -> Result<Expansion<'forms, Self>, ParseError> {
         match head.keyword() {
             Some(Keyword::Let) => Self::expand_let(form, &operands),
@@ -235,7 +235,7 @@ impl ExpressionKind {
     fn expand_application<'forms>(
         form: Form<'forms>,
         head: Form<'forms>,
-        operands: Forms<'forms>,
+        operands: FormList<'forms>,
     ) -> Result<Expansion<'forms, Self>, ParseError> {
         let kind: Self = match head.name_or_constructor::<FunctionName>(ExpectedForm::FunctionOrConstructor)? {
             NameOrConstructor::Name(function) => Self::Call { function },
@@ -252,7 +252,7 @@ impl ExpressionKind {
             return Err(form.malformed(FormUsage::Let));
         };
         let mut let_bindings: Vec<Spanned<LetBinding>> = Vec::new();
-        let mut children: Forms<'forms> = Forms::new();
+        let mut children: FormList<'forms> = FormList::new();
         for binding in bindings.list_items(FormUsage::Let)? {
             let [name, value]: [Form<'forms>; 2] = binding.list_of(FormUsage::Binding)?;
             let_bindings.push(Spanned::new(
@@ -269,7 +269,10 @@ impl ExpressionKind {
         ))
     }
 
-    fn expand_if<'forms>(form: Form<'forms>, operands: Forms<'forms>) -> Result<Expansion<'forms, Self>, ParseError> {
+    fn expand_if<'forms>(
+        form: Form<'forms>,
+        operands: FormList<'forms>,
+    ) -> Result<Expansion<'forms, Self>, ParseError> {
         let [_condition, _consequent, _alternative]: &[Form<'forms>] = operands.as_slice() else {
             return Err(form.malformed(FormUsage::If));
         };
@@ -284,7 +287,7 @@ impl ExpressionKind {
             return Err(form.malformed(FormUsage::Match));
         };
         let mut match_arms: Vec<Spanned<MatchArm>> = Vec::new();
-        let mut children: Forms<'forms> = Forms::new();
+        let mut children: FormList<'forms> = FormList::new();
         children.push(*scrutinee);
         for arm in arms {
             let [pattern, body]: [Form<'forms>; 2] = arm.list_of(FormUsage::Arm)?;
@@ -313,7 +316,7 @@ impl PatternKind {
                 Ok(Expansion::leaf(kind, form.span()))
             }
             FormKind::List => {
-                let Some((constructor, fields)): Option<(Form<'forms>, Forms<'forms>)> = form.split_head() else {
+                let Some((constructor, fields)): Option<(Form<'forms>, FormList<'forms>)> = form.split_head() else {
                     return Err(form.unexpected(ExpectedForm::Pattern));
                 };
                 let constructor: Spanned<ConstructorName> =
@@ -1146,7 +1149,8 @@ mod tests {
     #[test]
     fn test_truncated_and_damaged_source_never_panics() {
         let source: &str = "(struct P (x Float64)) # é\n(enum E (A Int32) (B))\n\
-                            (function f ((p P)) Int32 (let ((c '\\u{41}') (s \"é\\n\")) (match p ((P x) (if true -1i32 2i32)))))";
+                            (function f ((p P)) Int32 (let ((c '\\u{41}') (s \"é\\n\")) \
+                            (match p ((P x) (if true -1i32 2i32)))))";
         assert_eq!(DefinitionTree::parse(source).unwrap().definitions().len(), 3);
         let boundaries: Vec<usize> = source.char_indices().map(|(index, _)| index).collect();
         for &boundary in &boundaries {

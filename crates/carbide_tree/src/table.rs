@@ -1,8 +1,9 @@
 use crate::error::TreeError;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ops::Index;
 
 /// How many children a node has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChildCount(u32);
 
 impl ChildCount {
@@ -13,6 +14,16 @@ impl ChildCount {
     #[must_use]
     pub const fn new(count: u32) -> Self {
         Self(count)
+    }
+
+    /// The count of the parts of something that is known to have fewer than 2^32 of them.
+    ///
+    /// # Panics
+    ///
+    /// If `count` is 2^32 or more.
+    #[must_use]
+    pub fn of(count: usize) -> Self {
+        Self::try_from(count).expect("there are fewer than 2^32 parts")
     }
 
     /// The count with one child fewer, or `None` if there are no children. Loops that visit the children
@@ -34,6 +45,12 @@ impl ChildCount {
     #[must_use]
     pub(crate) const fn first_child_among(self, available: usize) -> Option<usize> {
         available.checked_sub(self.0 as usize)
+    }
+}
+
+impl Display for ChildCount {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        self.0.fmt(formatter)
     }
 }
 
@@ -74,10 +91,18 @@ impl NodeLimit {
         Self(node_count)
     }
 
+    /// Whether something may hold `node_count` nodes.
+    #[must_use]
+    pub fn allows(self, node_count: usize) -> bool {
+        u32::try_from(node_count).is_ok_and(|node_count: u32| node_count <= self.0)
+    }
+
     /// Whether something that already holds `node_count` nodes may hold one more.
     #[must_use]
     pub fn allows_another_after(self, node_count: usize) -> bool {
-        u32::try_from(node_count).is_ok_and(|node_count: u32| node_count < self.0)
+        node_count
+            .checked_add(1)
+            .is_some_and(|extended_count: usize| self.allows(extended_count))
     }
 }
 
@@ -180,7 +205,7 @@ impl<Item> Default for NodeTable<Item> {
 
 impl<Item> NodeTable<Item> {
     #[must_use]
-    pub(crate) const fn len(&self) -> usize {
+    pub(crate) const fn entry_count(&self) -> usize {
         self.entries.len()
     }
 
@@ -257,6 +282,14 @@ mod tests {
     fn test_child_count_from_a_length() {
         assert_eq!(ChildCount::try_from(3_usize), Ok(ChildCount::new(3)));
         assert_eq!(ChildCount::try_from(usize::MAX), Err(TreeError::TooManyNodes));
+        assert_eq!(ChildCount::of(3), ChildCount::new(3));
+        assert_eq!(ChildCount::of(3).to_string(), "3");
+    }
+
+    #[test]
+    #[should_panic(expected = "there are fewer than 2^32 parts")]
+    fn test_child_count_of_too_many_parts() {
+        let _ = ChildCount::of(usize::MAX);
     }
 
     #[test]

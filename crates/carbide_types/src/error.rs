@@ -1,4 +1,4 @@
-use crate::name::{EnumName, FieldName, StructName, TypeName, VariantName};
+use crate::name::TypeName;
 use smol_str::SmolStr;
 use thiserror::Error;
 
@@ -25,16 +25,4 @@ pub enum NameError {
 pub enum TypeError {
     #[error("Type name `{0}` is already registered")]
     TypeNameAlreadyRegistered(TypeName),
-    #[error("Struct `{struct_name}` has more than one field named `{field_name}`")]
-    DuplicateFieldName {
-        struct_name: StructName,
-        field_name: FieldName,
-    },
-    #[error("Enum `{0}` has no variants")]
-    NoVariants(EnumName),
-    #[error("Enum `{enum_name}` has more than one variant named `{variant_name}`")]
-    DuplicateVariantName {
-        enum_name: EnumName,
-        variant_name: VariantName,
-    },
 }
