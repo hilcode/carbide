@@ -1,7 +1,9 @@
-use crate::operand_rule::OperandRule;
-use carbide_ast::{Arity, Builtin, Callee, FunctionName, VariableName};
-use carbide_parser::{ConstructorName, QualifiedVariant, Span};
-use carbide_types::{EnumName, FieldName, StructName, TypeName, VariantName};
+use crate::builtin_signature::BuiltinSignature;
+use carbide_ast::{Callee, VariableName};
+use carbide_parser::{ConstructorName, QualifiedVariant};
+use carbide_types::{
+    Arity, Builtin, EnumName, FieldName, FunctionName, Span, StructName, TypeName, VariantIndex, VariantName,
+};
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use thiserror::Error;
 
@@ -60,6 +62,8 @@ pub enum CheckErrorKind {
         enum_name: EnumName,
         variant_name: VariantName,
     },
+    #[error("Enum `{0}` has more than {limit} variants", limit = VariantIndex::COUNT)]
+    TooManyVariants(EnumName),
     #[error("Function `{0}` is already defined")]
     DuplicateFunction(FunctionName),
     #[error("`{0}` is a built-in function and cannot be defined again")]
@@ -114,7 +118,7 @@ pub enum CheckErrorKind {
     },
     #[error(
         "Built-in function `{builtin}` needs {}, found {}",
-        OperandRule::describe(*.builtin),
+        BuiltinSignature::describe_operands(*.builtin),
         CheckErrorKind::quoted_list(.found)
     )]
     InvalidOperands { builtin: Builtin, found: Vec<TypeName> },
@@ -167,8 +171,9 @@ impl CheckErrorKind {
 mod tests {
     use super::{ArgumentRecipient, CheckError, CheckErrorKind};
     use crate::checker::Checker;
-    use carbide_ast::{Arity, Callee, FunctionName};
-    use carbide_parser::{DefinitionTree, SourcePosition};
+    use carbide_ast::Callee;
+    use carbide_parser::DefinitionTree;
+    use carbide_types::{Arity, FunctionName, SourcePosition};
 
     #[test]
     fn test_error_has_a_kind_and_a_location() {

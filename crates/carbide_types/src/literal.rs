@@ -1,8 +1,9 @@
-use carbide_types::{PrimitiveType, TypeId};
+use crate::kind::PrimitiveType;
+use crate::type_id::TypeId;
 use smol_str::SmolStr;
 
 /// A literal of a primitive type. Floats compare as IEEE 754 floats, so a NaN literal is not equal to itself,
-/// and so neither is a buffer that contains one. That is intended.
+/// and so neither is anything that contains one. That is intended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiteralValue {
     Void,
@@ -55,7 +56,7 @@ impl LiteralValue {
 #[cfg(test)]
 mod tests {
     use super::LiteralValue;
-    use carbide_types::TypeId;
+    use crate::type_id::TypeId;
     use smol_str::SmolStr;
 
     #[test]

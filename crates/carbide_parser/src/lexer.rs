@@ -2,14 +2,13 @@ use crate::error::ParseError;
 use crate::error::ParseErrorKind;
 use crate::literal::EscapeSequence;
 use crate::literal::NumberLiteral;
-use crate::span::SourcePosition;
-use crate::span::Span;
 use crate::span::Spanned;
-use crate::span::LINE_BREAK;
 use crate::symbol::Symbol;
-use carbide_ast::LiteralValue;
-use carbide_types::NameError;
+use carbide_types::SourcePosition;
 use carbide_types::SourceWord;
+use carbide_types::Span;
+use carbide_types::LINE_BREAK;
+use carbide_types::{LiteralValue, NameError};
 use smol_str::SmolStr;
 use std::iter::once;
 use std::str::Chars;
@@ -300,12 +299,11 @@ mod tests {
     use super::Token;
     use crate::error::ParseError;
     use crate::error::ParseErrorKind;
-    use crate::span::SourcePosition;
-    use crate::span::Span;
     use crate::span::Spanned;
     use crate::symbol::Symbol;
-    use carbide_ast::LiteralValue;
-    use carbide_types::NameError;
+    use carbide_types::SourcePosition;
+    use carbide_types::Span;
+    use carbide_types::{LiteralValue, NameError};
     use smol_str::SmolStr;
 
     impl Token {

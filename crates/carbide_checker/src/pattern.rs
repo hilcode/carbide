@@ -1,9 +1,9 @@
 use crate::constructor::Constructor;
 use crate::error::{CheckError, CheckErrorKind};
 use crate::lookup::TypeLookup;
-use carbide_ast::{Arity, MatchPattern, MatchPatternBuilder, MatchPatternSpec, VariableName};
-use carbide_parser::{Pattern, PatternKind, PatternNode, Span};
-use carbide_types::{PartList, TypeId, VacantPart};
+use carbide_ast::{MatchPattern, MatchPatternBuilder, MatchPatternSpec, VariableName};
+use carbide_parser::{Pattern, PatternKind, PatternNode};
+use carbide_types::{Arity, PartList, Span, TypeId, VacantPart};
 
 /// Work that remains when checking a pattern.
 enum Task<'tree> {
@@ -94,7 +94,7 @@ impl<'context, IsDefined: Fn(&VariableName) -> bool> PatternChecker<'context, Is
                 pending.push(Task::Emit(MatchPatternSpec::constructor(
                     resolved.kind(),
                     matched_type_id,
-                    part_count.child_count(),
+                    part_count,
                 )));
                 // Last first, so that the parts are checked from left to right.
                 pending.extend(

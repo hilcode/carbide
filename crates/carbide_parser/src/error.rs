@@ -1,6 +1,6 @@
-use crate::span::Span;
 use crate::syntax::QualifiedVariant;
 use carbide_types::NameError;
+use carbide_types::Span;
 use smol_str::SmolStr;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -210,8 +210,8 @@ mod tests {
     use super::FormUsage;
     use super::ParseError;
     use super::ParseErrorKind;
-    use crate::span::SourcePosition;
-    use crate::span::Span;
+    use carbide_types::SourcePosition;
+    use carbide_types::Span;
 
     #[test]
     fn test_error_display_includes_location() {

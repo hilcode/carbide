@@ -53,6 +53,11 @@ impl<'forest, Item> TreeNode<'forest, Item> {
     }
 
     #[must_use]
+    pub const fn position(self) -> NodePosition {
+        self.position
+    }
+
+    #[must_use]
     pub fn is_leaf(self) -> bool {
         self.entry().child_count().is_zero()
     }

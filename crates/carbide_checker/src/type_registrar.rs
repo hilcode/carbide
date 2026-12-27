@@ -1,9 +1,9 @@
 use crate::error::{CheckError, CheckErrorKind};
 use crate::lookup::TypeLookup;
-use carbide_parser::{EnumDeclaration, NewTypeDeclaration, Span, Spanned, StructDeclaration};
+use carbide_parser::{EnumDeclaration, NewTypeDeclaration, Spanned, StructDeclaration};
 use carbide_types::{
-    EnumDef, EnumDefBuilder, EnumName, FieldName, NewTypeDef, StructDef, StructDefBuilder, StructName, TypeError,
-    TypeId, TypeName, TypeRegistry, VacantField, VacantVariant, VariantName,
+    EnumDef, EnumDefBuilder, EnumName, FieldName, NewTypeDef, Span, StructDef, StructDefBuilder, StructName, TypeError,
+    TypeId, TypeName, TypeRegistry, VacantField, VacantVariant, VariantName, VariantRefusal,
 };
 
 /// Registers the types that a program defines, one at a time. A definition can only use types that are registered
@@ -60,13 +60,12 @@ impl<'registry> TypeRegistrar<'registry> {
         let mut builder: EnumDefBuilder = EnumDefBuilder::new(enum_name.clone());
         for variant in declaration.variants() {
             let name: &Spanned<VariantName> = variant.item().name();
-            let Some(vacant_variant): Option<VacantVariant<'_>> = builder.vacant_variant(name.item().clone()) else {
-                let kind: CheckErrorKind = CheckErrorKind::DuplicateVariant {
-                    enum_name,
-                    variant_name: name.item().clone(),
-                };
-                return Err(kind.at(name.span()));
-            };
+            let vacant_variant: VacantVariant<'_> =
+                builder
+                    .vacant_variant(name.item().clone())
+                    .map_err(|refusal: VariantRefusal| {
+                        Self::variant_refusal(refusal, &enum_name, name.item()).at(name.span())
+                    })?;
             let payload_type_ids: Vec<TypeId> = variant
                 .item()
                 .payload_types()
@@ -80,6 +79,17 @@ impl<'registry> TypeRegistrar<'registry> {
             .finish()
             .ok_or_else(|| CheckErrorKind::NoVariants(enum_name).at(declaration.name().span()))?;
         Self::as_check_result(self.registry.register_enum(definition), declaration.name().span())
+    }
+
+    /// Why `enum_name` cannot take the variant `variant_name`.
+    fn variant_refusal(refusal: VariantRefusal, enum_name: &EnumName, variant_name: &VariantName) -> CheckErrorKind {
+        match refusal {
+            VariantRefusal::DuplicateName => CheckErrorKind::DuplicateVariant {
+                enum_name: enum_name.clone(),
+                variant_name: variant_name.clone(),
+            },
+            VariantRefusal::TooManyVariants => CheckErrorKind::TooManyVariants(enum_name.clone()),
+        }
     }
 
     /// The registry's answer about a type name, with a refusal reported at `span`.
@@ -183,6 +193,12 @@ mod tests {
         for (source, message) in cases {
             assert_eq!(Checker::reject(source), message);
         }
+    }
+
+    #[test]
+    fn test_an_enum_with_too_many_variants_is_rejected() {
+        let variants: String = (0..=65_536).map(|number: u32| format!(" (V{number})")).collect();
+        assert!(Checker::reject(&format!("(enum Big{variants})")).ends_with("Enum `Big` has more than 65536 variants"));
     }
 
     #[test]

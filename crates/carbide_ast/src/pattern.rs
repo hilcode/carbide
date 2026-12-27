@@ -4,7 +4,7 @@ use crate::deferred::DeferredTreeBuilder;
 use crate::error::AstError;
 use crate::name::VariableName;
 use carbide_tree::{ChildCount, NodeLimit, Tree, TreeNode};
-use carbide_types::{TypeId, VariantIndex};
+use carbide_types::{Arity, TypeId, VariantIndex};
 
 /// Which of the ways to build a value of a type is meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,13 +49,13 @@ impl MatchPatternSpec {
     }
 
     #[must_use]
-    pub const fn constructor(constructor_kind: ConstructorKind, type_id: TypeId, part_count: ChildCount) -> Self {
+    pub const fn constructor(constructor_kind: ConstructorKind, type_id: TypeId, part_count: Arity) -> Self {
         Self {
             node: MatchPatternNode {
                 type_id,
                 kind: MatchPatternKind::Constructor(constructor_kind),
             },
-            child_count: part_count,
+            child_count: part_count.child_count(),
         }
     }
 }
@@ -162,7 +162,7 @@ mod tests {
             .push(MatchPatternSpec::constructor(
                 ConstructorKind::Struct,
                 TypeId::BOOL,
-                ChildCount::TWO,
+                Arity::TWO,
             ))
             .finish()
             .unwrap();
@@ -184,7 +184,7 @@ mod tests {
             .push(MatchPatternSpec::constructor(
                 ConstructorKind::NewType,
                 TypeId::BOOL,
-                ChildCount::ONE,
+                Arity::ONE,
             ))
             .push(MatchPatternSpec::binding(VariableName::new("x").unwrap(), TypeId::F64));
         assert!(matches!(

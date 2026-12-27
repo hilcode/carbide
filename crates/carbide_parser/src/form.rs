@@ -7,7 +7,6 @@ use crate::lexer::Atom;
 use crate::lexer::Lexer;
 use crate::lexer::SpannedToken;
 use crate::lexer::Token;
-use crate::span::Span;
 use crate::span::Spanned;
 use crate::symbol::NameOrConstructor;
 use crate::symbol::Symbol;
@@ -17,6 +16,7 @@ use crate::tree::SpannedNode;
 use carbide_tree::NodeLimit;
 use carbide_types::Keyword;
 use carbide_types::NameError;
+use carbide_types::Span;
 use carbide_types::TypeName;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -175,9 +175,9 @@ mod tests {
     use crate::error::FormDescription;
     use crate::error::ParseError;
     use crate::error::ParseErrorKind;
-    use crate::span::SourcePosition;
-    use crate::span::Span;
     use carbide_tree::NodeLimit;
+    use carbide_types::SourcePosition;
+    use carbide_types::Span;
 
     impl Form<'_> {
         fn depth(self) -> usize {

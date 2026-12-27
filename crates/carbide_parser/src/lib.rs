@@ -18,11 +18,8 @@ mod symbol;
 mod syntax;
 mod tree;
 
-pub use carbide_ast::{FunctionName, LiteralValue, VariableName};
-pub use carbide_tree::NodeLimit;
-pub use carbide_types::{EnumName, FieldName, NameError, NewTypeName, StructName, TypeName, VariantName};
 pub use error::{ExpectedForm, FormDescription, FormUsage, ParseError, ParseErrorKind};
-pub use span::{SourcePosition, Span, Spanned};
+pub use span::Spanned;
 pub use syntax::{
     ConstructorName, Definition, DefinitionTree, EnumDeclaration, Expression, ExpressionKind, ExpressionNode,
     FieldDeclaration, FunctionDeclaration, LetBinding, MatchArm, NewTypeDeclaration, Parameter, Pattern, PatternKind,

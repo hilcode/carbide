@@ -1,10 +1,9 @@
-use crate::callee::{Builtin, Callee};
+use crate::callee::Callee;
 use crate::kind::NodeKind;
-use crate::literal::LiteralValue;
-use crate::name::{FunctionName, VariableName};
+use crate::name::VariableName;
 use crate::pattern::{ConstructorKind, MatchPattern};
 use carbide_tree::ChildCount;
-use carbide_types::{FieldIndex, TypeId};
+use carbide_types::{Arity, Builtin, FieldIndex, FunctionName, LiteralValue, TypeId};
 
 /// What a caller says about a node. Where the node sits in the tree follows from the order in which an
 /// `AstBuilder` is given its nodes, so a spec has no position and no size.
@@ -46,15 +45,11 @@ impl NodeSpec {
     }
 
     #[must_use]
-    pub const fn function_call(
-        function_name: FunctionName,
-        return_type_id: TypeId,
-        argument_count: ChildCount,
-    ) -> Self {
+    pub const fn function_call(function_name: FunctionName, return_type_id: TypeId, argument_count: Arity) -> Self {
         Self {
             type_id: return_type_id,
             kind: NodeKind::Call(Callee::Function(function_name)),
-            child_count: argument_count,
+            child_count: argument_count.child_count(),
         }
     }
 
@@ -79,11 +74,11 @@ impl NodeSpec {
 
     /// A value of the type `type_id`, built by one of its constructors.
     #[must_use]
-    pub const fn construct(constructor_kind: ConstructorKind, type_id: TypeId, part_count: ChildCount) -> Self {
+    pub const fn construct(constructor_kind: ConstructorKind, type_id: TypeId, part_count: Arity) -> Self {
         Self {
             type_id,
             kind: NodeKind::Construct(constructor_kind),
-            child_count: part_count,
+            child_count: part_count.child_count(),
         }
     }
 
@@ -191,7 +186,7 @@ mod tests {
         assert_eq!(NodeSpec::local_let(name, TypeId::F64).child_count(), ChildCount::TWO);
         assert_eq!(NodeSpec::conditional(TypeId::F64).child_count(), ChildCount::new(3));
         assert_eq!(
-            NodeSpec::construct(ConstructorKind::Struct, TypeId::F64, ChildCount::new(4)).child_count(),
+            NodeSpec::construct(ConstructorKind::Struct, TypeId::F64, Arity::of(4)).child_count(),
             ChildCount::new(4)
         );
         assert_eq!(NodeSpec::match_arms(Vec::new(), TypeId::F64), None);
@@ -207,8 +202,7 @@ mod tests {
 
     #[test]
     fn test_function_call_has_the_given_argument_count() {
-        let spec: NodeSpec =
-            NodeSpec::function_call(FunctionName::new("area").unwrap(), TypeId::F64, ChildCount::new(3));
+        let spec: NodeSpec = NodeSpec::function_call(FunctionName::new("area").unwrap(), TypeId::F64, Arity::of(3));
         assert_eq!(spec.child_count(), ChildCount::new(3));
         assert_eq!(
             spec.kind,

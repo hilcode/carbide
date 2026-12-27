@@ -4,7 +4,6 @@ use crate::error::ParseError;
 use crate::error::ParseErrorKind;
 use crate::form::Form;
 use crate::form::FormList;
-use crate::span::Span;
 use crate::span::Spanned;
 use carbide_tree::ChildCount;
 use carbide_tree::Forest;
@@ -13,6 +12,7 @@ use carbide_tree::Tree;
 use carbide_tree::TreeBuilder;
 use carbide_tree::TreeError;
 use carbide_tree::TreeNode;
+use carbide_types::Span;
 
 /// Any number of trees, one after the other.
 #[derive(Debug, Clone, PartialEq)]
@@ -211,9 +211,9 @@ mod tests {
     use super::SpannedTree;
     use crate::error::ParseError;
     use crate::error::ParseErrorKind;
-    use crate::span::Span;
     use carbide_tree::NodeLimit;
     use carbide_tree::TreeError;
+    use carbide_types::Span;
 
     #[test]
     fn test_nodes_keep_their_kinds_and_spans() {

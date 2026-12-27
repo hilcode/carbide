@@ -1,5 +1,5 @@
 use carbide_ast::FunctionDefinition;
-use carbide_types::{TypeId, TypeKind, TypeRegistry};
+use carbide_types::{SourceMap, TypeId, TypeKind, TypeRegistry};
 use std::sync::Arc;
 
 /// A program that has been checked: its type definitions and its functions. Only a `Checker` makes one.
@@ -7,6 +7,7 @@ pub struct Module {
     registry: TypeRegistry,
     defined_type_ids: Vec<TypeId>,
     functions: Vec<FunctionDefinition>,
+    source_map: SourceMap,
 }
 
 impl Module {
@@ -16,11 +17,13 @@ impl Module {
         registry: TypeRegistry,
         defined_type_ids: Vec<TypeId>,
         functions: Vec<FunctionDefinition>,
+        source_map: SourceMap,
     ) -> Self {
         Self {
             registry,
             defined_type_ids,
             functions,
+            source_map,
         }
     }
 
@@ -33,6 +36,12 @@ impl Module {
     #[must_use]
     pub const fn defined_type_ids(&self) -> &[TypeId] {
         self.defined_type_ids.as_slice()
+    }
+
+    /// Where the nodes of the function bodies were written.
+    #[must_use]
+    pub const fn source_map(&self) -> &SourceMap {
+        &self.source_map
     }
 
     /// The functions in source order.

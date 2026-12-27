@@ -1,18 +1,18 @@
+use crate::builtin_signature::BuiltinSignature;
 use crate::constructor::Constructor;
 use crate::coverage::{CoverageFlaw, MatchCoverage};
 use crate::error::{ArgumentRecipient, CheckError, CheckErrorKind};
 use crate::lookup::TypeLookup;
-use crate::operand_rule::OperandRule;
 use crate::pattern::{CheckedPattern, PatternChecker};
 use crate::signature::SignatureTable;
 use carbide_ast::{
-    Arity, AstBuffer, AstBuilder, AstError, Builtin, Callee, FunctionDefinition, FunctionName, FunctionSignature,
-    MatchPattern, NodeSpec, ParameterDefinition, TreeError, VariableName,
+    AstBuffer, AstBuilder, AstError, Callee, FunctionDefinition, FunctionSignature, MatchPattern, NodeSpec,
+    ParameterDefinition, TreeError, VariableName,
 };
 use carbide_parser::{
-    ConstructorName, ExpressionKind, ExpressionNode, FunctionDeclaration, LetBinding, MatchArm, Span, Spanned,
+    ConstructorName, ExpressionKind, ExpressionNode, FunctionDeclaration, LetBinding, MatchArm, Spanned,
 };
-use carbide_types::{FieldDef, FieldIndex, FieldName, TypeId, TypeKind};
+use carbide_types::{Arity, Builtin, FieldDef, FieldIndex, FieldName, FunctionName, Span, TypeId, TypeKind};
 use std::collections::{HashMap, HashSet};
 use std::mem::take;
 use std::sync::Arc;
@@ -67,6 +67,8 @@ pub(crate) struct BodyChecker<'context> {
     signature_table: &'context SignatureTable,
     function_name: &'context FunctionName,
     builder: AstBuilder,
+    /// Where each node that has been added was written, in the same order.
+    node_spans: Vec<Span>,
     scope: HashMap<VariableName, TypeId>,
     /// Names of the `let` bindings before the value being checked. They are not visible yet, but the value ends up
     /// inside their `Let` nodes, so defining one of them again there would nest a second binding of the name
@@ -81,7 +83,7 @@ impl<'context> BodyChecker<'context> {
         signature: &FunctionSignature,
         lookup: TypeLookup<'context>,
         signature_table: &'context SignatureTable,
-    ) -> Result<FunctionDefinition, CheckError> {
+    ) -> Result<(FunctionDefinition, Vec<Span>), CheckError> {
         let name: &FunctionName = declaration.name().item();
         let root: ExpressionNode<'_> = declaration.body().root();
         let mut checker: Self = Self {
@@ -89,6 +91,7 @@ impl<'context> BodyChecker<'context> {
             signature_table,
             function_name: name,
             builder: AstBuilder::with_limit(root.limit()),
+            node_spans: Vec::new(),
             scope: signature
                 .parameters()
                 .iter()
@@ -98,8 +101,9 @@ impl<'context> BodyChecker<'context> {
         };
         let body_type_id: TypeId = checker.check_expression(root)?;
         lookup.expect_type(body_type_id, signature.return_type_id(), root.span())?;
-        Self::finish_body(checker.builder, root.span())
-            .map(|body: AstBuffer| FunctionDefinition::new(name.clone(), signature.clone(), body))
+        let body: AstBuffer = Self::finish_body(checker.builder, root.span())?;
+        let function: FunctionDefinition = FunctionDefinition::new(name.clone(), signature.clone(), body);
+        Ok((function, checker.node_spans))
     }
 
     /// The buffer of the body at `span`. A `let` becomes one node for each binding, so the buffer may be larger
@@ -113,7 +117,9 @@ impl<'context> BodyChecker<'context> {
         }
     }
 
-    fn push(&mut self, spec: NodeSpec) {
+    /// Adds the node `spec`, which was written at `span`.
+    fn push(&mut self, spec: NodeSpec, span: Span) {
+        self.node_spans.push(span);
         self.builder = take(&mut self.builder).push(spec);
     }
 
@@ -154,7 +160,7 @@ impl<'context> BodyChecker<'context> {
         let children: Vec<ExpressionNode<'tree>> = expression.children().collect();
         let pending: PendingExpression<'tree, 'context> = match expression.kind() {
             ExpressionKind::Literal(literal) => {
-                self.push(NodeSpec::literal(literal.clone()));
+                self.push(NodeSpec::literal(literal.clone()), span);
                 return Ok(Entered::Leaf(literal.type_id()));
             }
             ExpressionKind::Variable(name) => return self.check_variable(name, span).map(Entered::Leaf),
@@ -191,7 +197,7 @@ impl<'context> BodyChecker<'context> {
         let Some(&type_id): Option<&TypeId> = self.scope.get(name) else {
             return Err(CheckErrorKind::UnknownVariable(name.clone()).at(span));
         };
-        self.push(NodeSpec::variable(name.clone(), type_id));
+        self.push(NodeSpec::variable(name.clone(), type_id), span);
         Ok(type_id)
     }
 
@@ -366,24 +372,22 @@ impl<'context> BodyChecker<'context> {
             PendingExpression::FieldAccess(field) => {
                 let instance_type_id: TypeId = frame.child_type_ids[0];
                 let instance_span: Span = frame.children[0].span();
-                self.leave_field_access(field, instance_type_id, instance_span)
+                self.leave_field_access(field, instance_type_id, instance_span, frame.span)
             }
             PendingExpression::Call { function, signature } => {
                 let return_type_id: TypeId = signature.return_type_id();
                 let argument_count: Arity = Arity::of(frame.child_type_ids.len());
-                self.push(NodeSpec::function_call(
-                    function.clone(),
-                    return_type_id,
-                    argument_count.child_count(),
-                ));
+                self.push(
+                    NodeSpec::function_call(function.clone(), return_type_id, argument_count),
+                    frame.span,
+                );
                 Ok(return_type_id)
             }
             PendingExpression::Construct(constructor) => {
-                self.push(NodeSpec::construct(
-                    constructor.kind(),
-                    constructor.type_id(),
-                    constructor.arity().child_count(),
-                ));
+                self.push(
+                    NodeSpec::construct(constructor.kind(), constructor.type_id(), constructor.arity()),
+                    frame.span,
+                );
                 Ok(constructor.type_id())
             }
             PendingExpression::Operation(builtin) => self.leave_operation(builtin, &frame.child_type_ids, frame.span),
@@ -392,13 +396,13 @@ impl<'context> BodyChecker<'context> {
                 for binding in bindings.iter().rev() {
                     let name: &VariableName = binding.item().name().item();
                     self.scope.remove(name);
-                    self.push(NodeSpec::local_let(name.clone(), body_type_id));
+                    self.push(NodeSpec::local_let(name.clone(), body_type_id), frame.span);
                 }
                 Ok(body_type_id)
             }
             PendingExpression::If => {
                 let consequent_type_id: TypeId = frame.child_type_ids[1];
-                self.push(NodeSpec::conditional(consequent_type_id));
+                self.push(NodeSpec::conditional(consequent_type_id), frame.span);
                 Ok(consequent_type_id)
             }
             PendingExpression::Match { arms, patterns, .. } => {
@@ -416,7 +420,7 @@ impl<'context> BodyChecker<'context> {
                 let first_body_type_id: TypeId = frame.child_type_ids[1];
                 let node: NodeSpec = NodeSpec::match_arms(patterns, first_body_type_id)
                     .expect("a `match` without arms is refused when it is entered");
-                self.push(node);
+                self.push(node, frame.span);
                 Ok(first_body_type_id)
             }
         }
@@ -427,6 +431,7 @@ impl<'context> BodyChecker<'context> {
         field: &Spanned<FieldName>,
         instance_type_id: TypeId,
         instance_span: Span,
+        span: Span,
     ) -> Result<TypeId, CheckError> {
         let instance_kind: Arc<TypeKind> = self.lookup.kind_of(instance_type_id);
         let TypeKind::Struct(definition) = &*instance_kind else {
@@ -439,7 +444,7 @@ impl<'context> BodyChecker<'context> {
             };
             return Err(kind.at(field.span()));
         };
-        self.push(NodeSpec::field_access(field_index, found.type_id()));
+        self.push(NodeSpec::field_access(field_index, found.type_id()), span);
         Ok(found.type_id())
     }
 
@@ -449,7 +454,8 @@ impl<'context> BodyChecker<'context> {
         operand_type_ids: &[TypeId],
         span: Span,
     ) -> Result<TypeId, CheckError> {
-        let Some(result_type_id): Option<TypeId> = OperandRule::result_type_of(builtin, operand_type_ids, self.lookup)
+        let Some(result_type_id): Option<TypeId> =
+            BuiltinSignature::result_type_of(builtin, operand_type_ids, self.lookup)
         else {
             let kind: CheckErrorKind = CheckErrorKind::InvalidOperands {
                 builtin,
@@ -460,7 +466,7 @@ impl<'context> BodyChecker<'context> {
             };
             return Err(kind.at(span));
         };
-        self.push(NodeSpec::builtin_call(builtin, result_type_id));
+        self.push(NodeSpec::builtin_call(builtin, result_type_id), span);
         Ok(result_type_id)
     }
 }

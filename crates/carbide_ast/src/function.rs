@@ -1,6 +1,6 @@
 use crate::buffer::AstBuffer;
-use crate::name::{FunctionName, VariableName};
-use carbide_types::{PartList, TypeId, VacantPart};
+use crate::name::VariableName;
+use carbide_types::{FunctionName, PartList, TypeId, VacantPart};
 
 /// A function parameter, with its declared type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +115,8 @@ impl FunctionDefinition {
 mod tests {
     use super::*;
     use crate::buffer::AstBuilder;
-    use crate::literal::LiteralValue;
     use crate::node::NodeSpec;
+    use carbide_types::LiteralValue;
 
     #[test]
     fn test_parameters_are_added_in_order_under_free_names() {

@@ -26,6 +26,24 @@ impl ChildCount {
         Self::try_from(count).expect("there are fewer than 2^32 parts")
     }
 
+    /// How many things there are once one is added to `count` for each child.
+    #[must_use]
+    pub const fn added_to(self, count: u32) -> u32 {
+        count + self.0
+    }
+
+    /// How many of `count` things are left once one is taken for each child.
+    ///
+    /// # Panics
+    ///
+    /// If there are fewer than that.
+    #[must_use]
+    pub const fn taken_from(self, count: usize) -> usize {
+        count
+            .checked_sub(self.0 as usize)
+            .expect("there are enough to take from")
+    }
+
     /// The count with one child fewer, or `None` if there are no children. Loops that visit the children
     /// of a node repeat this until it runs out.
     #[must_use]
@@ -112,15 +130,23 @@ impl Default for NodeLimit {
     }
 }
 
-/// Where a node sits in its tree. Only a tree hands them out.
+/// Where a node sits among the nodes of its tree, which are stored with children before their parents. Only a tree
+/// hands them out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodePosition(u32);
 
 impl NodePosition {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub(crate) const fn new(index: u32) -> Self {
+    pub const fn at(index: u32) -> Self {
         Self(index)
+    }
+
+    /// The element of `elements` for the node at this position, if `elements` has something for each node, in the
+    /// order of the nodes.
+    #[must_use]
+    pub fn select<Element>(self, elements: &[Element]) -> Option<&Element> {
+        elements.get(self.0 as usize)
     }
 
     /// The position just before this one.
@@ -290,6 +316,13 @@ mod tests {
     #[should_panic(expected = "there are fewer than 2^32 parts")]
     fn test_child_count_of_too_many_parts() {
         let _ = ChildCount::of(usize::MAX);
+    }
+
+    #[test]
+    fn test_a_position_selects_the_element_of_its_node() {
+        let elements: [char; 2] = ['a', 'b'];
+        assert_eq!(NodePosition::at(1).select(&elements), Some(&'b'));
+        assert_eq!(NodePosition::at(2).select(&elements), None);
     }
 
     #[test]

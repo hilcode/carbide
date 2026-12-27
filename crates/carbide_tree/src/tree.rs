@@ -197,10 +197,10 @@ mod tests {
     #[test]
     fn test_builder_errors() {
         let missing: fn(u32) -> TreeError = |position: u32| TreeError::MissingChildren {
-            position: NodePosition::new(position),
+            position: NodePosition::at(position),
         };
         let unattached: fn(u32) -> TreeError = |root: u32| TreeError::UnattachedSubtree {
-            root: NodePosition::new(root),
+            root: NodePosition::at(root),
         };
         let cases: [(&[(&str, u32)], TreeError); 5] = [
             (&[], TreeError::EmptyTree),
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(
             builder.push("sum", ChildCount::TWO),
             Err(TreeError::MissingChildren {
-                position: NodePosition::new(1)
+                position: NodePosition::at(1)
             })
         );
         builder.push("wrap", ChildCount::ONE).unwrap();

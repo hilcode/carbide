@@ -1,8 +1,7 @@
 use crate::callee::Callee;
-use crate::literal::LiteralValue;
 use crate::name::VariableName;
 use crate::pattern::{ConstructorKind, MatchPattern};
-use carbide_types::FieldIndex;
+use carbide_types::{FieldIndex, LiteralValue};
 
 /// What a node does. The children of a node are its operands, in the order described per kind.
 #[derive(Debug, Clone, PartialEq)]

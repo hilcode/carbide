@@ -29,6 +29,11 @@ impl<Name: Eq + Hash, Part> PartList<Name, Part> {
     }
 
     #[must_use]
+    pub(crate) const fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }

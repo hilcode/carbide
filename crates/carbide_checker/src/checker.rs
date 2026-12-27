@@ -6,7 +6,7 @@ use crate::signature::SignatureTable;
 use crate::type_registrar::TypeRegistrar;
 use carbide_ast::{FunctionDefinition, FunctionSignature};
 use carbide_parser::{Definition, DefinitionTree, Spanned};
-use carbide_types::{TypeId, TypeRegistry};
+use carbide_types::{SourceMap, Span, TypeId, TypeRegistry};
 
 /// Turns a syntax tree into a typed `Module`, or reports the first thing that is wrong with it.
 pub struct Checker;
@@ -25,6 +25,7 @@ impl Checker {
         let mut signature_table: SignatureTable = SignatureTable::default();
         let mut defined_type_ids: Vec<TypeId> = Vec::new();
         let mut functions: Vec<FunctionDefinition> = Vec::new();
+        let mut source_map: SourceMap = SourceMap::default();
         for definition in tree.definitions().iter().map(Spanned::item) {
             match definition {
                 Definition::NewType(declaration) => defined_type_ids.push(registrar.register_new_type(declaration)?),
@@ -33,17 +34,15 @@ impl Checker {
                 Definition::Function(declaration) => {
                     let signature: FunctionSignature = signature_table.signature_of(declaration, lookup)?;
                     // The body is checked before the signature is added, so a function cannot call itself.
-                    functions.push(BodyChecker::check_function(
-                        declaration,
-                        &signature,
-                        lookup,
-                        &signature_table,
-                    )?);
+                    let (function, node_spans): (FunctionDefinition, Vec<Span>) =
+                        BodyChecker::check_function(declaration, &signature, lookup, &signature_table)?;
+                    source_map.add_function(function.name().clone(), node_spans);
+                    functions.push(function);
                     signature_table.insert(declaration.name().item().clone(), signature);
                 }
             }
         }
-        Ok(Module::new(registry, defined_type_ids, functions))
+        Ok(Module::new(registry, defined_type_ids, functions, source_map))
     }
 }
 
@@ -77,7 +76,45 @@ mod tests {
     use super::Checker;
     use crate::module::Module;
     use carbide_ast::{FunctionDefinition, NodeRef, ParameterDefinition};
-    use carbide_types::{TypeId, TypeName};
+    use carbide_types::{NodeLocation, Span, TypeId, TypeName};
+
+    #[test]
+    fn test_the_source_map_has_the_span_of_every_node() {
+        let source: &str = "(struct P (x Int32)) (function f ((a Int32)) Int32 \
+                            (let ((p (P a)) (b 1i32)) (match (if true p.x (+ b a)) (found found))))";
+        let module: Module = Checker::accept(source);
+        let function: &FunctionDefinition = &module.functions()[0];
+        let written: Vec<&str> = function
+            .body()
+            .node_refs()
+            .map(|node: NodeRef<'_>| {
+                let location: NodeLocation = NodeLocation::new(function.name().clone(), node.position());
+                let span: Span = module.source_map().span_of(&location).unwrap();
+                &source[span.start().column() as usize - 1..span.end().column() as usize - 1]
+            })
+            .collect();
+        // Children come before their parents, and each node of a `let` with two bindings has the span of the whole.
+        let whole_let: &str = "(let ((p (P a)) (b 1i32)) (match (if true p.x (+ b a)) (found found)))";
+        assert_eq!(
+            written,
+            [
+                "a",
+                "(P a)",
+                "1i32",
+                "true",
+                "p",
+                "p.x",
+                "b",
+                "a",
+                "(+ b a)",
+                "(if true p.x (+ b a))",
+                "found",
+                "(match (if true p.x (+ b a)) (found found))",
+                whole_let,
+                whole_let,
+            ]
+        );
+    }
 
     #[test]
     fn test_empty_program() {

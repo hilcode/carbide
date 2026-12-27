@@ -9,8 +9,6 @@ use crate::form::FormKind;
 use crate::form::FormList;
 use crate::lexer::Atom;
 use crate::lexer::FieldChain;
-use crate::span::SourcePosition;
-use crate::span::Span;
 use crate::span::Spanned;
 use crate::symbol::NameOrConstructor;
 use crate::symbol::Symbol;
@@ -31,17 +29,18 @@ use crate::syntax::PatternKind;
 use crate::syntax::StructDeclaration;
 use crate::syntax::VariantDeclaration;
 use crate::tree::Expansion;
-use carbide_ast::FunctionName;
-use carbide_ast::LiteralValue;
 use carbide_ast::VariableName;
 use carbide_tree::NodeLimit;
-use carbide_types::EnumName;
 use carbide_types::FieldName;
+use carbide_types::FunctionName;
 use carbide_types::Keyword;
 use carbide_types::NewTypeName;
+use carbide_types::SourcePosition;
+use carbide_types::Span;
 use carbide_types::StructName;
 use carbide_types::TypeName;
 use carbide_types::VariantName;
+use carbide_types::{EnumName, LiteralValue};
 
 impl DefinitionTree {
     /// Parses a whole source text, stopping at the first error. Source text may nest as deeply as memory allows.
@@ -334,8 +333,6 @@ mod tests {
     use crate::error::FormUsage;
     use crate::error::ParseError;
     use crate::error::ParseErrorKind;
-    use crate::span::SourcePosition;
-    use crate::span::Span;
     use crate::span::Spanned;
     use crate::syntax::Definition;
     use crate::syntax::DefinitionTree;
@@ -351,16 +348,17 @@ mod tests {
     use crate::syntax::QualifiedVariant;
     use crate::syntax::StructDeclaration;
     use crate::syntax::VariantDeclaration;
-    use carbide_ast::FunctionName;
-    use carbide_ast::LiteralValue;
     use carbide_ast::VariableName;
     use carbide_tree::NodeLimit;
-    use carbide_types::EnumName;
+    use carbide_types::FunctionName;
     use carbide_types::NameError;
     use carbide_types::NewTypeName;
+    use carbide_types::SourcePosition;
+    use carbide_types::Span;
     use carbide_types::StructName;
     use carbide_types::TypeName;
     use carbide_types::VariantName;
+    use carbide_types::{EnumName, LiteralValue};
     use std::iter::once;
 
     /// Takes apart a value that a test knows to have a particular shape.

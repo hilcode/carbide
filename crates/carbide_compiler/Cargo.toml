@@ -1,0 +1,19 @@
+[package]
+name = "carbide_compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+carbide_tree.workspace = true
+carbide_types.workspace = true
+carbide_ast.workspace = true
+carbide_checker.workspace = true
+carbide_vm.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+carbide_tree = { workspace = true, features = ["test-support"] }
+carbide_parser.workspace = true
+carbide_types = { workspace = true, features = ["test-support"] }
+carbide_vm = { workspace = true, features = ["test-support"] }

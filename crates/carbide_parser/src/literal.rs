@@ -1,8 +1,7 @@
 //! Interpretation of the text of numeric literals and escape sequences.
 
 use crate::error::ParseErrorKind;
-use carbide_ast::LiteralValue;
-use carbide_types::SourceWord;
+use carbide_types::{LiteralValue, SourceWord};
 use smol_str::SmolStr;
 use std::num::ParseIntError;
 use std::str::Chars;
@@ -166,7 +165,7 @@ mod tests {
     use super::EscapeSequence;
     use super::NumberLiteral;
     use crate::error::ParseErrorKind;
-    use carbide_ast::LiteralValue;
+    use carbide_types::LiteralValue;
     use smol_str::SmolStr;
     use std::str::Chars;
 

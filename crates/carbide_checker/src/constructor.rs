@@ -1,8 +1,10 @@
 use crate::error::{ArgumentRecipient, CheckErrorKind};
 use crate::lookup::TypeLookup;
-use carbide_ast::{Arity, ConstructorKind};
+use carbide_ast::ConstructorKind;
 use carbide_parser::{ConstructorName, QualifiedVariant};
-use carbide_types::{EnumDef, FieldDef, NewTypeDef, StructDef, TypeId, TypeKind, TypeName, VariantDef, VariantIndex};
+use carbide_types::{
+    Arity, EnumDef, FieldDef, NewTypeDef, StructDef, TypeId, TypeKind, TypeName, VariantDef, VariantIndex,
+};
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::Arc;
 

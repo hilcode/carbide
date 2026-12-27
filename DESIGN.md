@@ -104,7 +104,7 @@ Identifiers, symbols, and string literals use `SmolStr`:
 ```
 
 #### Sum Types (Enums)
-An enum has at least one variant, because a type without variants would have no values.
+An enum has at least one variant, because a type without variants would have no values, and at most 65,536, so that a VM instruction can name a variant (§6.1).
 
 ```lisp
 # Enum Definition
@@ -263,8 +263,9 @@ Source text reaches the VM in stages:
 * **The typed tree**: A `let` with several bindings becomes one `Let` node for each, with the value and the rest as its children. Struct, new-type, and enum values are `Construct` nodes, and a field access holds the index of its field. A `Match` node holds one `MatchPattern` for each arm, a typed tree stored flat like an `AstBuffer`, and its children are the scrutinee and the bodies of the arms. A `match` must be exhaustive, and every arm must match some value that the arms before it do not. Both are checked without recursion too, and the error for a missing case shows an example of a value that no arm matches.
 * **Annotations**: Function parameter and return types are written explicitly. Types inside function bodies are inferred locally.
 * **Scoping**: The bindings of one `let` do not see each other. A name cannot be defined while it is already in scope, so there is no shadowing: not by `let`, not by pattern variables, and not of parameters.
-* **Built-in functions**: Operators such as `+` are ordinary calls, not a separate form. The functions that the VM implements directly form a closed set, the `Builtin` enum, and a `Call` node names either a function of the module or a `Builtin` (its `Callee`). The checker knows `+ - * / %` (two numbers of one type), `sqrt` (one float), `< <= > >=` (two numbers or characters of one type), `== !=` (two values of one primitive type; floats follow IEEE 754, so `NaN` is not equal to itself), `and or xor` (two `Bool`s), and `not` (one `Bool`). There are no implicit conversions, and a function cannot be given the name of a built-in function.
+* **Built-in functions**: Operators such as `+` are ordinary calls, not a separate form. The functions that the VM implements directly form a closed set, the `Builtin` enum, and a `Call` node names either a function of the module or a `Builtin` (its `Callee`). The checker knows `+ - * / %` (two numbers of one type), `sqrt` (one float), `< <= > >=` (two numbers or characters of one type), `== !=` (two values of one primitive type; floats follow IEEE 754, so `NaN` is not equal to itself), `and or xor` (two `Bool`s), and `not` (one `Bool`). `and` and `or` short-circuit: the second operand is only evaluated if the first does not decide the result. Every other call evaluates all of its arguments first. There are no implicit conversions, and a function cannot be given the name of a built-in function.
 * **Errors**: Checking stops at the first error, as parsing does, and every error carries a source span.
+* **Source map**: The typed tree holds no source positions, so trees compare by what they do. Instead the `Module` keeps a `SourceMap` beside its trees: for each function, the span of every node of its body, in the order of their positions (`NodePosition`). Every node of a `let` with several bindings has the span of the whole `let`, and patterns are not in the map. A tree that was not parsed, such as one built by genetic programming, has a map once it has been formatted (§5.7) and parsed again, so no node ever has to say that it has no position.
 * **No recursion (for now)**: Because a function can call only the functions before it, the call graph has no cycles, and the checker has no search for them to do. A function that calls itself is reported as unsupported recursion. This guarantees termination and makes maximum stack depths computable before execution (§6.2). Support for recursion will be added later.
 * **Collections**: `(List T)`, `(Map K V)`, `(Set T)`, and `(Option T)` are built-in type constructors (§3.8). They are written with `(empty Type)`, `(list element...)`, `(Option::Some value)`, and `(Option::None Type)`, and each use is instantiated to a ground type (§3.4). `Option::Some` and `Option::None` may be matched like the variants of any other enum: `(match found ((Option::Some value) value) (Option::None 0.0f64))`. The names `List`, `Map`, `Set`, and `Option` cannot be given to user-defined types.
 * **Built-in operations on collections**. Like the operators, they are built-in functions and cannot be redefined.
@@ -458,35 +459,32 @@ Compiling an AST to bytecode is linear in its size: a function compiles to at mo
 
 ```rust
 pub enum OpCode {
-    PushConstant(u32),                         // Index into the program's constant pool
-    GetLocal(u32),                             // Parameters are the first locals of a frame
-    SetLocal(u32),
-    CallFunction(u32),                         // Direct O(1) index into the function table
-    CallBuiltin { builtin: Builtin, operand: PrimitiveType }, // `operand`: type of the first argument
-    BranchIfFalse(u32),                        // Forward offsets only: there are no loops yet
-    Jump(u32),
-    JumpUnlessVariant { variant_index: u16, offset: u32 },
-    MakeStruct(u16),
-    MakeEnum { variant_index: u16, payload_count: u16 },
-    GetField(u16),                             // Field of a struct or payload value of an enum
-    MakeList(u32),                             // Pops that many values and pushes a list of them
-    CallCollection { builtin: Builtin, argument_count: u8 }, // A built-in operation on collections
-    MapFunction(u32),                          // `map` with a function of the program
-    FoldFunction(u32),                         // `fold` with a function of the program
-    MapOperator { builtin: Builtin, operand: PrimitiveType },  // `map` with an operator such as `sqrt`
-    FoldOperator { builtin: Builtin, operand: PrimitiveType }, // `fold` with an operator such as `+`
+    PushConstant(ConstantIndex),             // Index into the program's constant pool
+    GetLocal(LocalSlot),                     // Parameters are the first locals of a frame
+    SetLocal(LocalSlot),
+    TeeLocal(LocalSlot),                     // Like `SetLocal`, but leaves the value on the stack
+    CallFunction(EmittedCall),               // A `FunctionIndex`: a direct O(1) index into the function table
+    CallBuiltin(EmittedBuiltin),             // A `BuiltinOperation`: a built-in function and what it has to know about its operands
+    BranchIfFalse(JumpOffset),               // Forward offsets only: there are no loops yet
+    Jump(JumpOffset),
+    JumpUnlessVariant { variant_index: VariantIndex, offset: JumpOffset },
+    MakeStruct(Arity),                       // Field count
+    MakeEnum { variant_index: VariantIndex, payload_count: Arity },
+    GetField(PartIndex),                     // Field of a struct or payload value of an enum
     Return,
-    Unreachable,                               // Failure of the last arm of an exhaustive `match`
+    Unreachable,                             // Failure of the last arm of an exhaustive `match`
 }
 ```
 
-Every instruction fits in 64 bits. Jump offsets are relative and function indexes are program-wide, so functions are simply laid out one after the other. Local variables, pattern variables, and parameters live in numbered slots of the function's frame, which sits on the operand stack; a `match` compiles to a chain of tests that jump to the next arm on failure, and pattern variables name the slot that holds the part they match. The compiler (`Compiler::compile(module, "main")`) also computes the static stack bounds (§6.2) while it emits code.
+Every instruction is 64 bits, aligned to 64 bits. The operands that refer to something are types of their own, which do not hand out their numbers, so one cannot be used for another. A `VariantIndex` is 16 bits wide, so that it fits next to a jump offset. Jump offsets are relative and function indexes are program-wide, so functions are simply laid out one after the other. Local variables, pattern variables, and parameters live in numbered slots of the function's frame, which sits on the operand stack; slots are reused by scopes that do not overlap. The compiler (`Compiler::compile(module, &entry_name)`) also computes the static stack limits (§6.2) while it emits code. Like the front end, it never recurses once per level of nesting. For every instruction that can fail (integer arithmetic and `sqrt`), the `Program` records the node that it evaluates (§6.2).
+
+A `match` compiles to a chain of tests that jump to the next arm on failure. A pattern variable names the slot that holds the part it matches, and a part is only copied to a slot if it is bound to a variable or has parts of its own to test, so a pattern node costs at most four instructions. `and` and `or` compile to branches, like an `if`, so no `BuiltinOperation` stands for them, and none exists for an operand type that its function does not take. Code for `map`, `fold`, and collections is added with Milestone 6.
 
 #### Runtime Stack `Value` Representation
 At the VM execution layer, data values on the operand stack are represented by `enum Value`:
 
 ```rust
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]                   // `PartialEq` for tests only: the built-in `==` compares primitives
 pub enum Value {
     Void,
     Bool(bool),
@@ -497,19 +495,20 @@ pub enum Value {
     Float(f64),
     Char(char),
     String(SmolStr),
-    Struct(Arc<[Value]>),
-    Enum { variant_index: u16, payload: Arc<[Value]> },
-    List(imbl::Vector<Value>),
-    Map(imbl::OrdMap<OrderedValue, Value>),
-    Set(imbl::OrdSet<OrderedValue>),
+    Struct(SharedValueList),
+    Enum { variant_index: VariantIndex, payload: SharedValueList },
 }
 ```
-*(`OrderedValue` wraps a `Value` and orders it as described in §3.7. An `Option` is an `Enum` whose variant 0 is `Option::None` and variant 1 is `Option::Some`.)*
+*(`SharedValueList` is a shared `Arc<[Value]>`, and an empty one needs no allocation. Values can nest as deeply as there are types, so dropping one recurses only up to a fixed depth and continues with a loop below that.)*
+*(Integers of up to 64 bits share `Int` or `UInt`, and a `Float32` is stored widened to `f64`; the instruction that operates on a value knows its width.)*
 *(New-types like `Uuid`, which wraps a `String`, are stored unboxed at runtime as `Value::String`, achieving zero allocation indirection while compile-time AST checking enforces distinct `TypeId`s).*
+*(Milestone 6 adds `List(imbl::Vector<Value>)`, `Map(imbl::OrdMap<OrderedValue, Value>)`, and `Set(imbl::OrdSet<OrderedValue>)`, where `OrderedValue` wraps a `Value` and orders it as described in §3.7. An `Option` is an `Enum` whose variant 0 is `Option::None` and variant 1 is `Option::Some`.)*
 
 ### 6.2 Error Handling & Gas Step Limit
 
-Functions always terminate (§3.7), but some arithmetic operations can fail. Execution then stops with a `VmError`:
+Functions always terminate (§3.7), but some arithmetic operations can fail. Execution then stops with a `VmError`, which `execute` returns in an `ExecutionError` together with the `NodeLocation` of the failure: the name of the function and the position of the node in its body. A `SourceMap` (§3.7) turns that into a line and column. Looking it up costs nothing while a program runs without failing, and needs no source text to compile. A VM that returns an error has emptied its stacks, so it holds no values of the failed run.
+
+The errors are:
 
 * Division or modulo by zero.
 * `sqrt` of a negative number.
@@ -531,14 +530,18 @@ pub enum VmError {
 }
 
 pub struct CarbideVm {
-    stack: Vec<Value>,
-    frames: Vec<CallFrame>,   // One per active function call: return address and locals base
+    stack: OperandStack,
+    frames: CallStack,        // One `CallFrame` per active function call: return address and locals base
 }
 
 
 impl CarbideVm {
-    pub fn execute(&mut self, program: &Program) -> Result<Value, VmError> {
-        let mut instruction_pointer: InstructionAddress = program.entry_point();
+    pub fn execute(&mut self, program: &Program) -> Result<Value, ExecutionError> {
+        // Empties both stacks, and allocates them to the limits of the program.
+        self.prepare(program);
+        // Where the locals of the running function are is kept at hand, because many instructions need it.
+        let (mut instruction_pointer, mut locals_base): (InstructionAddress, FrameBase) =
+            self.enter(program.entry_function(), InstructionAddress::START);
         loop {
             match program.instruction(instruction_pointer) {
                 // Opcode execution logic: advances, jumps, calls or returns...
@@ -551,7 +554,7 @@ impl CarbideVm {
 
 Violated VM invariants, such as stack underflow or a value of the wrong type, are bugs in Carbide rather than program errors, so they are not `VmError` variants.
 
-#### Static Stack Bounds
+#### Static Stack Limits
 Without recursion the call graph is acyclic, so the compiler computes the maximum call depth (the longest path through the graph) and the maximum operand stack size in linear time. The VM allocates both stacks to those sizes before execution, so neither can overflow or grow while running, and no call depth limit is needed.
 
 #### Gas Limit (Introduced with Genetic Programming)
@@ -675,7 +678,8 @@ To eliminate heap allocation thrashing during evaluation loops, each OS worker t
 use rayon::prelude::*;
 
 pub fn evaluate_population(
-    population: &[AstBuffer],
+    population: &[Module],
+    entry_name: &FunctionName,
     host_context: &HostContext,
     max_gas: Gas,
 ) -> Vec<f64> {
@@ -683,12 +687,12 @@ pub fn evaluate_population(
         .par_iter()
         .map_init(
             CarbideVm::new, // One VM stack allocation per Rayon worker thread
-            |vm: &mut CarbideVm, candidate_ast: &AstBuffer| {
-                let bytecode: Vec<OpCode> = Compiler::compile(candidate_ast);
-                match vm.execute_with_context_and_gas(&bytecode, host_context, max_gas) {
+            |vm: &mut CarbideVm, candidate: &Module| {
+                let program: Program = Compiler::compile(candidate, entry_name)
+                    .expect("every candidate has the entry function, without parameters");
+                match vm.execute_with_context_and_gas(&program, host_context, max_gas) {
                     Ok(result_value) => host_context.compute_fitness(result_value),
-                    Err(VmError::GasExhausted) => 0.0, // Fitness penalty for excessive cost
-
+                    // Fitness penalty for a failed run, such as one of excessive cost.
                     Err(_) => 0.0,
                 }
             },
@@ -696,6 +700,8 @@ pub fn evaluate_population(
         .collect()
 }
 ```
+
+The compiler takes a `Module`, which only the checker can make (§3.7), while the genetic programming engine builds `AstBuffer`s. How an evolved candidate becomes part of a `Module` is still to be decided.
 
 
 ---
@@ -712,7 +718,7 @@ carbide/
 ├── rust-toolchain.toml         # Rust stable toolchain configuration
 ├── DESIGN.md                   # This architecture document
 ├── crates/
-│   ├── carbide_types/          # TypeRegistry, TypeId, Primitive definitions
+│   ├── carbide_types/          # TypeRegistry, TypeId, primitives, literals, built-ins, spans, SourceMap
 │   ├── carbide_tree/           # Flat post-order Tree/Forest, TreeBuilder, NodeLimit
 │   ├── carbide_ast/            # AstBuffer, AstNode arena, AstFormatter pretty-printer
 │   ├── carbide_parser/         # S-expression lexer & parser (# comments, literals)
@@ -723,6 +729,8 @@ carbide/
 │   └── carbide_cli/            # `carbide` command-line interface
 └── benches/                    # Criterion benchmarks (Lexer, Compiler, VM MIPS, Rayon)
 ```
+
+`carbide_vm` depends on no crate of the front end (`carbide_parser`, `carbide_ast`, `carbide_checker`, `carbide_compiler`), so that a host can ship precompiled bytecode and the VM alone. What both sides need is in `carbide_types` and `carbide_tree`, which is where `NodePosition` is, so that only a tree hands one out.
 
 ---
 

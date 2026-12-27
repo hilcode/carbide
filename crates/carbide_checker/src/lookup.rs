@@ -1,6 +1,6 @@
 use crate::error::{CheckError, CheckErrorKind};
-use carbide_parser::{Span, Spanned};
-use carbide_types::{TypeId, TypeKind, TypeName, TypeRegistry};
+use carbide_parser::Spanned;
+use carbide_types::{Span, TypeId, TypeKind, TypeName, TypeRegistry};
 use std::sync::Arc;
 
 /// Read access to the types of the program being checked.

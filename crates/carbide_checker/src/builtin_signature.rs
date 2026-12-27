@@ -1,67 +1,33 @@
 use crate::lookup::TypeLookup;
-use carbide_ast::{Arity, Builtin};
-use carbide_types::{PrimitiveType, TypeId, TypeKind};
+use carbide_types::{Arity, Builtin, OperandRule, PrimitiveType, TypeId};
 
-/// What a built-in function requires of its operands, which all have one type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OperandRule {
-    /// Numbers, producing a number of their type.
-    Numeric,
-    /// Numbers or characters, producing a `Bool`.
-    Ordered,
-    /// Values of a primitive type, producing a `Bool`.
-    Primitive,
-    /// `Bool`s, producing a `Bool`.
-    Boolean,
-    /// A float, producing a float of its type.
-    Float,
-}
+/// How the checker types a call of a built-in function.
+pub(crate) struct BuiltinSignature;
 
-impl OperandRule {
-    const fn of(builtin: Builtin) -> Self {
-        match builtin {
-            Builtin::Add | Builtin::Subtract | Builtin::Multiply | Builtin::Divide | Builtin::Remainder => {
-                Self::Numeric
-            }
-            Builtin::SquareRoot => Self::Float,
-            Builtin::LessThan | Builtin::LessThanOrEqual | Builtin::GreaterThan | Builtin::GreaterThanOrEqual => {
-                Self::Ordered
-            }
-            Builtin::Equal | Builtin::NotEqual => Self::Primitive,
-            Builtin::And | Builtin::Or | Builtin::Xor | Builtin::Not => Self::Boolean,
-        }
-    }
-
-    fn accepts(self, primitive_type: PrimitiveType) -> bool {
-        match self {
-            Self::Numeric => primitive_type.is_numeric(),
-            Self::Ordered => primitive_type.is_numeric() || primitive_type == PrimitiveType::Char,
-            Self::Primitive => true,
-            Self::Boolean => primitive_type == PrimitiveType::Bool,
-            Self::Float => primitive_type.is_float(),
-        }
-    }
-
-    fn accepts_type(self, type_id: TypeId, lookup: TypeLookup<'_>) -> bool {
-        matches!(&*lookup.kind_of(type_id), TypeKind::Primitive(primitive_type) if self.accepts(*primitive_type))
-    }
-
+impl BuiltinSignature {
     /// The operands that `builtin` requires.
-    pub(crate) fn describe(builtin: Builtin) -> &'static str {
-        match Self::of(builtin) {
-            Self::Numeric => "two operands of the same numeric type",
-            Self::Ordered => "two operands of the same numeric or `Char` type",
-            Self::Primitive => "two operands of the same primitive type",
-            Self::Boolean if builtin.arity() == Arity::ONE => "one `Bool` operand",
-            Self::Boolean => "two `Bool` operands",
-            Self::Float => "one `Float32` or `Float64` operand",
+    pub(crate) fn describe_operands(builtin: Builtin) -> &'static str {
+        match OperandRule::of(builtin) {
+            OperandRule::Numeric => "two operands of the same numeric type",
+            OperandRule::Ordered => "two operands of the same numeric or `Char` type",
+            OperandRule::Primitive => "two operands of the same primitive type",
+            OperandRule::Boolean if builtin.arity() == Arity::ONE => "one `Bool` operand",
+            OperandRule::Boolean => "two `Bool` operands",
+            OperandRule::Float => "one `Float32` or `Float64` operand",
         }
     }
 
-    const fn result_type(self, operand_type_id: TypeId) -> TypeId {
-        match self {
-            Self::Numeric | Self::Float => operand_type_id,
-            Self::Ordered | Self::Primitive | Self::Boolean => TypeId::BOOL,
+    fn accepts_type(rule: OperandRule, type_id: TypeId, lookup: TypeLookup<'_>) -> bool {
+        lookup
+            .kind_of(type_id)
+            .primitive_type()
+            .is_some_and(|primitive_type: PrimitiveType| rule.accepts(primitive_type))
+    }
+
+    const fn result_type(rule: OperandRule, operand_type_id: TypeId) -> TypeId {
+        match rule {
+            OperandRule::Numeric | OperandRule::Float => operand_type_id,
+            OperandRule::Ordered | OperandRule::Primitive | OperandRule::Boolean => TypeId::BOOL,
         }
     }
 
@@ -75,9 +41,9 @@ impl OperandRule {
         let rule: OperandRule = OperandRule::of(builtin);
         match operand_type_ids {
             [first, rest @ ..]
-                if rest.iter().all(|type_id: &TypeId| type_id == first) && rule.accepts_type(*first, lookup) =>
+                if rest.iter().all(|type_id: &TypeId| type_id == first) && Self::accepts_type(rule, *first, lookup) =>
             {
-                Some(rule.result_type(*first))
+                Some(Self::result_type(rule, *first))
             }
             _ => None,
         }

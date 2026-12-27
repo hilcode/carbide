@@ -8,13 +8,13 @@
 //! work.
 
 mod body;
+mod builtin_signature;
 mod checker;
 mod constructor;
 mod coverage;
 mod error;
 mod lookup;
 mod module;
-mod operand_rule;
 mod pattern;
 mod signature;
 mod type_registrar;

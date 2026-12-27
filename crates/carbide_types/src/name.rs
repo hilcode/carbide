@@ -159,6 +159,7 @@ define_name!(EnumName, Capitalized);
 define_name!(NewTypeName, Capitalized);
 define_name!(VariantName, Capitalized);
 define_name!(FieldName, Uncapitalized);
+define_name!(FunctionName, Uncapitalized);
 
 macro_rules! convert_to_type_name {
     ($($kind_name:ident),+) => {

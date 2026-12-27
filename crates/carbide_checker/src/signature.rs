@@ -1,7 +1,8 @@
 use crate::error::{CheckError, CheckErrorKind};
 use crate::lookup::TypeLookup;
-use carbide_ast::{Builtin, FunctionName, FunctionSignature, FunctionSignatureBuilder, VacantParameter};
+use carbide_ast::{FunctionSignature, FunctionSignatureBuilder, VacantParameter};
 use carbide_parser::{FunctionDeclaration, Parameter, Spanned};
+use carbide_types::{Builtin, FunctionName};
 use std::collections::HashMap;
 
 /// The signatures of the functions that have been checked, which are the ones that can be called.

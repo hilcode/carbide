@@ -127,11 +127,10 @@ impl AstBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::callee::Builtin;
     use crate::kind::NodeKind;
-    use crate::literal::LiteralValue;
     use crate::name::VariableName;
     use crate::pattern::{MatchPattern, MatchPatternBuilder, MatchPatternSpec};
+    use carbide_types::{Builtin, LiteralValue};
 
     impl NodeSpec {
         fn f64_literal(value: f64) -> Self {

@@ -1,6 +1,5 @@
 use crate::error::ParseError;
 use crate::error::ParseErrorKind;
-use crate::span::Span;
 use crate::span::Spanned;
 use crate::syntax::ConstructorName;
 use crate::syntax::QualifiedVariant;
@@ -8,6 +7,7 @@ use carbide_types::EnumName;
 use carbide_types::Keyword;
 use carbide_types::NameError;
 use carbide_types::NameRule;
+use carbide_types::Span;
 use carbide_types::TypeName;
 use carbide_types::VariantName;
 use smol_str::SmolStr;

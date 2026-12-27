@@ -1,0 +1,20 @@
+[package]
+name = "carbide_vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# What only tests need, including those of crates that depend on this one: comparison of values, the instructions of a
+# program, stack limits made from numbers, and what `carbide_types` offers to tests.
+test-support = ["carbide_types/test-support"]
+
+[dependencies]
+carbide_tree.workspace = true
+carbide_types.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+carbide_tree = { workspace = true, features = ["test-support"] }
+carbide_types = { workspace = true, features = ["test-support"] }

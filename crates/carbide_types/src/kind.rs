@@ -14,6 +14,12 @@ macro_rules! define_primitive_types {
         impl PrimitiveType {
             pub(crate) const ALL: [Self; [$(Self::$variant),+].len()] = [$(Self::$variant),+];
 
+            /// Every primitive type, for tests of crates that depend on this one.
+            #[cfg(any(test, feature = "test-support"))]
+            pub fn all() -> impl Iterator<Item = Self> {
+                Self::ALL.into_iter()
+            }
+
             #[must_use]
             pub const fn type_id(self) -> TypeId {
                 TypeId::new(self as u32)
@@ -70,9 +76,45 @@ impl PrimitiveType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FieldIndex(u32);
 
-/// Which variant of its enum a variant is. Only the enum's definition hands them out.
+/// Which variant of its enum a variant is. Only the enum's definition hands them out. It is 16 bits wide so that
+/// an instruction of the VM can name a variant and still have room for another operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VariantIndex(u32);
+pub struct VariantIndex(u16);
+
+impl VariantIndex {
+    /// The most variants that an enum can have: one for each index.
+    pub const COUNT: usize = 1 << u16::BITS;
+
+    /// The index of the variant at `position`, without an enum that has one.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn at(position: u16) -> Self {
+        Self(position)
+    }
+}
+
+/// The position of a part of a value: a field of a struct, or a value of the payload of a variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PartIndex(u32);
+
+impl PartIndex {
+    /// The positions in order, to pair with the parts of something.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..=u32::MAX).map(Self)
+    }
+
+    /// The part of `parts` at this position, if there is one.
+    #[must_use]
+    pub fn select<Part>(self, parts: &[Part]) -> Option<&Part> {
+        parts.get(self.0 as usize)
+    }
+}
+
+impl From<FieldIndex> for PartIndex {
+    fn from(field_index: FieldIndex) -> Self {
+        Self(field_index.0)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FieldDef {
@@ -230,14 +272,18 @@ pub struct EnumDef {
 }
 
 impl EnumDef {
-    /// The enum with all of `variants`, for tests, or `None` if there are none or two of them have the same name.
+    /// The enum with all of `variants`, for tests, or `None` if there are none, more than an enum can have, or two of
+    /// the same name.
     /// An `EnumDefBuilder` takes them one at a time.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn new(name: EnumName, variants: Vec<VariantDef>) -> Option<Self> {
         let mut builder: EnumDefBuilder = EnumDefBuilder::new(name);
         for variant in variants {
-            builder.vacant_variant(variant.name)?.declare(variant.payload_types);
+            builder
+                .vacant_variant(variant.name)
+                .ok()?
+                .declare(variant.payload_types);
         }
         builder.finish()
     }
@@ -254,7 +300,7 @@ impl EnumDef {
 
     /// The variants in order, each with which variant it is.
     pub fn indexed_variants(&self) -> impl Iterator<Item = (VariantIndex, &VariantDef)> {
-        (0..).map(VariantIndex).zip(&self.variants)
+        (0..=u16::MAX).map(VariantIndex).zip(&self.variants)
     }
 
     /// The variant called `name`, if there is one, and which variant it is.
@@ -281,9 +327,19 @@ impl EnumDefBuilder {
         }
     }
 
-    /// The place for a variant called `name`, or `None` if there is a variant of that name already.
-    pub fn vacant_variant(&mut self, name: VariantName) -> Option<VacantVariant<'_>> {
-        self.variants.vacant(name).map(VacantVariant)
+    /// The place for a variant called `name`.
+    ///
+    /// # Errors
+    ///
+    /// If there is a variant of that name already, or if the enum has as many variants as an enum can have.
+    pub fn vacant_variant(&mut self, name: VariantName) -> Result<VacantVariant<'_>, VariantRefusal> {
+        let is_full: bool = self.variants.part_count() == VariantIndex::COUNT;
+        let vacant_part: VacantPart<'_, VariantName, VariantDef> =
+            self.variants.vacant(name).ok_or(VariantRefusal::DuplicateName)?;
+        if is_full {
+            return Err(VariantRefusal::TooManyVariants);
+        }
+        Ok(VacantVariant(vacant_part))
     }
 
     /// The enum, or `None` if it has no variants.
@@ -297,6 +353,13 @@ impl EnumDefBuilder {
             variants: self.variants.finish(),
         })
     }
+}
+
+/// Why an enum cannot take another variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariantRefusal {
+    DuplicateName,
+    TooManyVariants,
 }
 
 /// A variant whose name is free, and whose payload is still to be given.
@@ -319,6 +382,15 @@ pub enum TypeKind {
 }
 
 impl TypeKind {
+    /// Which primitive type this is, if it is one.
+    #[must_use]
+    pub const fn primitive_type(&self) -> Option<PrimitiveType> {
+        match self {
+            Self::Primitive(primitive_type) => Some(*primitive_type),
+            Self::NewType(_) | Self::Struct(_) | Self::Enum(_) => None,
+        }
+    }
+
     /// How source text writes the type.
     #[must_use]
     pub fn name(&self) -> TypeName {
@@ -404,12 +476,48 @@ mod tests {
         let color: EnumName = EnumName::new("Color").unwrap();
         let red: VariantName = VariantName::new("Red").unwrap();
         let mut builder: EnumDefBuilder = EnumDefBuilder::new(color.clone());
-        assert!(builder.vacant_variant(red.clone()).is_some());
+        assert!(builder.vacant_variant(red.clone()).is_ok());
         assert_eq!(builder.finish(), None);
         let mut builder: EnumDefBuilder = EnumDefBuilder::new(color);
         builder.vacant_variant(red.clone()).unwrap().declare(Vec::new());
-        assert!(builder.vacant_variant(red).is_none());
+        assert_eq!(builder.vacant_variant(red).err(), Some(VariantRefusal::DuplicateName));
         assert_eq!(builder.finish().unwrap().variants().len(), 1);
+    }
+
+    #[test]
+    fn test_an_enum_takes_only_as_many_variants_as_there_are_indexes() {
+        let name: fn(usize) -> VariantName = |number: usize| VariantName::new(format!("V{number}")).unwrap();
+        let mut builder: EnumDefBuilder = EnumDefBuilder::new(EnumName::new("Big").unwrap());
+        for number in 0..65_536 {
+            builder.vacant_variant(name(number)).unwrap().declare(Vec::new());
+        }
+        assert_eq!(
+            builder.vacant_variant(name(65_536)).err(),
+            Some(VariantRefusal::TooManyVariants)
+        );
+        assert_eq!(
+            builder.vacant_variant(name(0)).err(),
+            Some(VariantRefusal::DuplicateName)
+        );
+        let definition: EnumDef = builder.finish().unwrap();
+        assert_eq!(
+            definition
+                .indexed_variants()
+                .last()
+                .map(|(index, _): (VariantIndex, &VariantDef)| index),
+            Some(VariantIndex(u16::MAX))
+        );
+    }
+
+    #[test]
+    fn test_parts_are_selected_by_position() {
+        let parts: [char; 2] = ['a', 'b'];
+        let selected: Vec<Option<&char>> = PartIndex::all()
+            .take(3)
+            .map(|index: PartIndex| index.select(&parts))
+            .collect();
+        assert_eq!(selected, [Some(&'a'), Some(&'b'), None]);
+        assert_eq!(PartIndex::from(FieldIndex(1)).select(&parts), Some(&'b'));
     }
 
     #[test]
@@ -437,6 +545,7 @@ mod tests {
         ];
         for (kind, name) in kinds {
             assert_eq!(kind.name(), TypeName::new(name).unwrap());
+            assert_eq!(kind.primitive_type(), (name == "Int32").then_some(PrimitiveType::I32));
         }
     }
 

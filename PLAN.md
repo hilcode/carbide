@@ -11,7 +11,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 | **1. Type System & Arena Layout** | Racing registrations of one name; array index corruption during AST subtree mutation. | One `RwLock` over all registry state; only the registry creates `TypeId`s and only an `AstBuilder` makes an `AstBuffer` from scratch, and every `AstBuffer`, extracted and edited ones included, is validated as a whole tree; unit test coverage across 0, 1, and many fields. |
 | **2. Parser** | Malformed input causing panics; imprecise error locations. | Source spans on every syntax node; tests over malformed input. |
 | **3. Type Checker** | Accepting ill-typed programs; disagreeing with the types of GP-built trees. | Positive and negative tests per construct, including calls of functions that are not defined yet, and of a function by itself; the checker's rules become the reference for GP tree validity. |
-| **4. Bytecode Compiler & VM Kernel** | Stack corruption; wrong static stack bounds; arithmetic errors panicking. | Explicit opcode bounds checking; checked arithmetic returning `VmError`; tests of computed stack depths; isolated VM unit testing. |
+| **4. Bytecode Compiler & VM Kernel** | Stack corruption; wrong static stack limits; arithmetic errors panicking. | Explicit opcode bounds checking; checked arithmetic returning `VmError`; tests of computed stack depths; isolated VM unit testing. |
 | **5. Standalone CLI** | Results printed incorrectly (unboxed new-types, variant names). | `TypeId`-driven value printer; end-to-end tests in `tests/cli.rs`. |
 | **6. Collections** | Ordering of keys; failure of lookups. | Tree-based `Map`/`Set` with a total order on values; lookups return `Option`. |
 | **7. Host FFI & Panic Handling** | Native host panics unwinding through VM; state mutation side-effects. | `std::panic::catch_unwind`; strictly read-only `&HostContext` interface. |
@@ -68,6 +68,11 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 ### Milestone 4: Compiler & VM Kernel (`carbide_compiler`, `carbide_vm`)
 **Focus**: Linear compilation, VM operand stack, and safe execution (High Risk).
 
+- **Decisions** (made while implementing; see DESIGN.md §6.1 and §6.2):
+  - An instruction is 64 bits, so a variant index is 16 bits wide, and the checker rejects an enum with more than 65,536 variants.
+  - Like the checker, the compiler never recurses once per level of nesting, and dropping a deeply nested value recurses only up to a fixed depth.
+  - Since a function only calls the functions before it, the compiler knows what a call needs when it compiles it, and computes the stack limits in the same pass. Debug builds of the VM assert that neither stack outgrows its limit.
+  - Syntax trees hold no source positions. The checker keeps them in a `SourceMap` beside the trees, and a runtime error names the function and node that failed, which the map turns into a line and column.
 - **Scope**:
   - Linear $O(N)$ AST to bytecode compiler emitting 64-bit aligned instructions (`OpCode`).
   - Operand stack execution engine using unboxed `Value` representation.
@@ -87,7 +92,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 - **Scope**:
   - `carbide check` and `carbide run`.
   - `TypeId`-driven printer for the result of `main`.
-  - Rendering of parse, type, and runtime errors.
+  - Rendering of parse, type, and runtime errors, the last with the line and column that the module's `SourceMap` gives for the failing node.
   - Escaping of unprintable characters, such as control characters and text direction overrides, in error messages. Several messages copy source text as it is (invalid escapes, malformed numbers, field accesses, and the names in a `NameError`), so a source file could send control sequences to the terminal. Escape them in one place, where a message is displayed, and leave quotes, backslashes, other non-ASCII text, and the zero-width joiners (allowed in names) alone.
 - **Expected Outcomes**:
   - A `.cb` program runs end to end and prints its result in Carbide syntax.
@@ -166,6 +171,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Restricted operator & terminal set filtering (`allow-operators`, `allow-terminals`) for domain-constrained seeding and mutation (e.g. `and`, `or`, `xor`, `not` and boolean inputs).
   - Ephemeral Random Constants (ERCs) and Gaussian noise perturbation.
   - Gas limit step counter (`gas_remaining -= 1`) and `VmError::GasExhausted` in `carbide_vm`.
+  - Deciding how an evolved candidate, an `AstBuffer`, becomes part of a `Module`, which is what the compiler takes and only the checker makes.
   - A setting that decides whether unreachable `match` arms are an error. The checker rejects them, which may be too strict for genetic programming, where crossover and mutation can make an arm unreachable.
   - Investigating how long `match` checking takes for enums with many variants. Its time grows with the square of the number of arms, because each arm is checked against a copy of the rows before it, and `EnumDef::variant` finds each variant by a linear search. Measure it before changing either; this matters only if generated enums can have thousands of variants.
   - Soft parsimony pressure ($\lambda \times \text{node\_count}$) and Adaptive Dynamic Gas Scaling ($2.0 \times \text{MedianGas}$).
@@ -203,6 +209,8 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 
 ## To Consider Later
 
+- **Precompiled bytecode**: a host must be able to ship bytecode and `carbide_vm` without the front end. This needs a serialized form of `Program` with a format version, and validation when one is loaded, because the VM trusts its programs: it panics on an invalid one, and only debug builds check the stack limits. The type information that is needed to read results must be saved with the program, and so must its `SourceMap` if runtime errors are to show where they happened.
+- **Benchmarking the cost of dropping values**: dropping the last copy of a struct or enum value walks the values that it holds, so that deeply nested values are dropped without recursion, and this is done for small flat values too. When the VM benchmarks are written (DESIGN.md §10), measure what this costs, because genetic programming runs a great many evaluations.
 - **Recursion** (DESIGN.md §3.7).
 - **Operators on user-defined types**: the built-in functions accept only primitive types, so the operands of a new-type, struct, or enum must be taken apart with `match` first. Decide how operators work on custom types, together with how user code compares them (DESIGN.md §3.7).
 - **Accessors for the parts of syntax nodes**: the number of children of a syntax tree node is only a convention of its `ExpressionKind` (`If` has three, `Let` one for each binding and then the body, `Match` the scrutinee and then one for each arm), so the checker indexes and zips `children()` itself. Accessors that pair each binding with its value and each arm with its body may be worth adding.
@@ -214,6 +222,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 - **Error handling**: errors in `carbide_ast` and `carbide_types` carry raw values, so a message shows `NodePosition(3)` through `{:?}`. Once the errors of every crate are rendered for users (Milestone 5), decide on one approach: a `Display` for each such value, or errors that the CLI renders with the source span and type names at hand, as for the rule errors below.
 - **Generating `let`, `match`, and non-empty collections**: generation builds structs, enums, new-types, `Option`s, and empty collections (with `Vocabulary::with_types`), but not `let`, `match` (taking an enum apart), or collections with elements.
 - **Fallibility analysis**: inferring which expressions and functions can fail, so that simplification can preserve errors (DESIGN.md §5.5).
+- **Lazy, memoized arguments**: only `and` and `or` leave an operand unevaluated; a call of a function evaluates all of its arguments first. Computing an argument on first use, and only once, would make `(f (/ 1i32 0i32))` succeed if `f` never uses its parameter. It needs no heap allocation if return values, constructor fields, and built-in operands are always computed, so that a pending argument never outlives the frame that created it. Open points: an argument that is passed on must refer back to its original slot, or it is computed twice; the static stack limits would become upper bounds rather than exact, because an argument can be computed deep inside the callee; and `map`, `fold`, and host calls must say what they compute up front.
 
 ---
 
