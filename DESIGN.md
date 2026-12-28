@@ -68,22 +68,23 @@ Carbide primitives mirror Rust's core bit-width types. Literals carry explicit o
 
 #### Lexical Rules
 * Words are separated only by whitespace and parentheses. Quotes and `#` do not end a word, so `don't` and `a"b"` are single, invalid names; write `a "b"`.
-* A word starting with an ASCII digit (`0` to `9`), optionally after `+` or `-`, is a number; any other word is a name.
-* Every number carries a type suffix; an unsuffixed number is an error. Integer literals must fit their type. Float literals must be finite, and one that is not written as zero must not round to zero (`1e-999f64` is out of range). A leading sign is part of the literal. A `-` on an unsigned literal is always an error, even on zero (`-0u8`).
+* A word starting with an ASCII digit (`0` to `9`), optionally after `+` or `-`, is a number. `true`, `false`, and the named floats below are literals, so, like a number, none of them is a name. Any other word is a name.
+* Every number carries a type suffix; an unsuffixed number is an error. Integer literals must fit their type. A float literal with digits must be finite, and one that is not written as zero must not round to zero (`1e-999f64` is out of range). A leading sign is part of the literal. A `-` on an unsigned literal is always an error, even on zero (`-0u8`).
 * Integers may be written in binary (`0b1010u8`), octal (`0o17i32`), or hexadecimal (`0xFFu8`). The value must fit the type, so `0xFFi8` is out of range and `-0x80i8` is not.
+* The floats that have no digits are written by name: `Float32_INFINITY`, `Float64_INFINITY`, `Float32_NAN`, and `Float64_NAN`, each with an optional leading sign, which has no effect on a `NaN`.
 * Digits may be separated by `_` after the first (`1_000_000i64`, `0b1111_0000u8`).
 * Floats are decimal, may have an exponent (`1e-3f64`), and may omit the fraction (`2f64`). A fraction needs digits on both sides of the point: `0.5f64`, not `.5f64`.
 * String and character literals support the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, and `\u{...}`. They may not contain a raw line feed.
 * A string or character literal must be followed by whitespace, a parenthesis, or the end of the text, as a word is: `"a"b` and `"a""b"` are errors.
 * Lists and field accesses may nest as deeply as memory allows. The lexer, the form reader, and the parser keep their pending work on a stack of their own, and the syntax tree stores expressions and patterns flat, in post-order, so nothing recurses once per level.
 * Source text is UTF-8 without a byte order mark; a leading one is an error. Whitespace is any Unicode whitespace. The only line ending is a line feed (`\n`), so CRLF works too. A carriage return on its own is whitespace that does not end a line, or a comment.
-* Names consist of the characters that may continue a Unicode identifier (`XID_Continue`: letters, digits, combining marks, and `_`, among others) and `- + * / % < > = ! ?`. They cannot start with a combining mark. The zero-width non-joiner and joiner (U+200C, U+200D) are allowed, because some scripts need them to spell words correctly, so two names can look alike and still differ. Names are compared in normalization form C, so a precomposed `é` and an `e` followed by a combining accent are the same name.
+* Names consist of the characters that may continue a Unicode identifier (`XID_Continue`: letters, digits, combining marks, and `_`, among others) and `- + * / % < > = ! ?`. They cannot start with a combining mark, and they cannot hold an unprintable character (§7), such as a Hangul filler, even where Unicode allows it in an identifier. The zero-width non-joiner and joiner (U+200C, U+200D) are allowed, because some scripts need them to spell words correctly, so two names can look alike and still differ. Names are compared in normalization form C, so a precomposed `é` and an `e` followed by a combining accent are the same name.
 * Types and constructors start with an uppercase or titlecase letter, including the primitive types; nothing else does. Many scripts, such as Chinese, Arabic, Hebrew, and Devanagari, have no case, so their letters can start other names but not the name of a type or constructor. Struct, enum, and variant names are therefore capitalized, while function, field, parameter, and variable names are not. Literal suffixes are part of the literal and stay short: `i32` marks an `Int32`, `u8` a `Word8`, and `f64` a `Float64`.
 * The only qualified name is an enum constructor, such as `Shape::Circle`.
 * `.` is never part of a name. It is reserved for field access (§3.3).
 * `#` at the start of a token starts a comment that runs to the end of the line.
 * `Void` has exactly one value, written `()`; `()` is not a type name.
-* `new-type`, `struct`, `enum`, `function`, `function-host`, `let`, `if`, and `match` are reserved words. `true` and `false` are not reserved words but `Bool` literals, so, like a number, neither is a name.
+* `new-type`, `struct`, `enum`, `function`, `function-host`, `let`, `if`, and `match` are reserved words.
 
 ### 3.2 String Storage: `SmolStr`
 Identifiers, symbols, and string literals use `SmolStr`:
@@ -410,7 +411,7 @@ Built-in algebraic reduction rules automatically contract standard identities:
 | **Branch Elimination** | `(if true $then $else)` / `(if false $then $else)` | `$then` / `$else` |
 | **Constant Folding** | `(+ 2.0f64 3.0f64)` | `5.0f64` |
 
-Simplification serves genetic programming and keeps the *logical* meaning of an expression, not its exact behaviour. A rule such as `(* 0 $e) -> 0` means "don't bother evaluating `$e`", even if `$e` could fail. Floats count as the numbers they stand for, so the quirks of floating-point arithmetic are ignored: `(- $e $e)` is `0` and `(== $e $e)` is `true` even when `$e` is an infinity or `NaN`, `(* $e 0)` is `0` whatever `$e` is, and `-0.0` and `0.0` are the same number, both in constant folding and when two subexpressions are compared. Only constant folding is exact: it gives the result that running the expression would, and leaves alone a call that would fail or whose float result is not finite.
+Simplification serves genetic programming and keeps the *logical* meaning of an expression, not its exact behaviour. A rule such as `(* 0 $e) -> 0` means "don't bother evaluating `$e`", even if `$e` could fail. Floats count as the numbers they stand for, so the quirks of floating-point arithmetic are ignored: `(- $e $e)` is `0` and `(== $e $e)` is `true` even when `$e` is an infinity or `NaN`, `(* $e 0)` is `0` whatever `$e` is, and `-0.0` and `0.0` are the same number, both in constant folding and when two subexpressions are compared. Only constant folding is exact: it gives the result that running the expression would, and leaves alone a call that would fail.
 
 Simplification is one bottom-up pass. A node is reduced as long as a rule applies to it, and the nodes that a rule builds are reduced at once, so the pass leaves nothing reducible.
 
@@ -647,9 +648,13 @@ The `carbide` CLI runs programs without any embedding host or genetic programmin
 
 A standalone program consists of `new-type`, `struct`, `enum`, `function`, and `function-host` definitions. No host provides the host functions, so a program that calls one fails with a runtime error. It needs no `function-target`, which only GP domain specifications require. The named return type rule for `main` (§3.5) applies.
 
-**Result printing** happens after execution ends and uses Carbide literal and constructor syntax. The printer is driven by the return type's `TypeId`, because runtime values alone carry neither type names nor variant names, and new-types are unboxed.
+**Result printing** happens after execution ends and uses Carbide literal and constructor syntax, so what is printed can be read back as an expression: `(Point 1.0f64 2.0f64)`, `(Shape::Circle 1.5f64)`, `Shape::Dot`, `(Distance (Meters 3.0f64))`. The printer (`ValuePrinter` in `carbide_vm`) is driven by the return type's `TypeId`, because runtime values alone carry neither type names nor variant names, and new-types are unboxed. Like the compiler, it never recurses once per level of nesting. The result is written as it is printed, not gathered first, because the text of a value that shares its parts can be far larger than the value itself.
 
-**Runtime errors** (§6.2) are reported by `carbide run`. There is no gas limit.
+**Errors** are written to standard error as `file.cb:line:column: error: message`, followed by the line with the region underlined; of a long line, only a part around the start of the region is shown, and of a long message, which can quote source text, only the start and the end. A compile error, such as a missing `main`, has no location. A program file that cannot be read, or output that cannot be written, is reported as `carbide: cannot …`; a reader of the output that went away is not reported. **Runtime errors** (§6.2) are reported by `carbide run`, at the node that failed. There is no gas limit.
+
+Unprintable characters, meaning control characters, line and paragraph separators, interlinear annotation characters, and the invisible characters with Unicode's `Default_Ignorable_Code_Point` property (from `icu_properties`), such as text direction overrides and fillers, are shown as escapes wherever a message holds text of the user's (source text and paths), so that none of it reaches the terminal as it is. The zero-width joiners (§3.1) and variation selectors are left alone. The same characters are escaped in printed `Char` and `String` results.
+
+`carbide` exits with 0 on success, 1 if the program cannot be read, checked, or run, or the output cannot be written, and 2 if the command line is wrong. These hold even when standard error cannot be written. The command line is parsed with `clap`, which provides `-h`/`--help`, `help [command]`, and `-V`/`--version`; its usage errors are shown as `clap` writes them, arguments included.
 
 ---
 

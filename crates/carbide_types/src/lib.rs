@@ -15,6 +15,7 @@ mod registry;
 mod source_map;
 mod span;
 mod type_id;
+mod unprintable;
 mod word;
 
 pub use arity::Arity;
@@ -33,4 +34,5 @@ pub use registry::TypeRegistry;
 pub use source_map::{NodeLocation, SourceMap};
 pub use span::{SourcePosition, Span, LINE_BREAK};
 pub use type_id::TypeId;
+pub use unprintable::ShownCharacter;
 pub use word::SourceWord;

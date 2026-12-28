@@ -12,6 +12,7 @@ mod call_stack;
 mod error;
 mod opcode;
 mod operation;
+mod printer;
 mod program;
 mod stack;
 mod value;
@@ -24,6 +25,7 @@ pub use operation::{
     ArithmeticOperation, BinaryOperation, BuiltinOperation, Comparison, FloatType, IntegerWidth, NumberType,
     UnaryOperation,
 };
+pub use printer::ValuePrinter;
 pub use program::{
     CallRequirement, EmittedBuiltin, EmittedCall, EndedFunction, FrameLayout, JumpKind, OpenFunction, OpenJump,
     Program, ProgramBuilder, StackLimit,

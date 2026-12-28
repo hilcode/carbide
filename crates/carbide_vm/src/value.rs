@@ -168,7 +168,7 @@ mod tests {
     use super::*;
 
     impl Value {
-        fn structure(values: Vec<Value>) -> Value {
+        pub(crate) fn structure(values: Vec<Value>) -> Value {
             Value::Struct(values.into_iter().collect())
         }
     }

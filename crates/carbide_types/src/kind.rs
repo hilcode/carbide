@@ -3,9 +3,9 @@ use crate::part_list::{PartList, VacantPart};
 use crate::type_id::TypeId;
 
 /// Defines `PrimitiveType` and everything else that is fixed per primitive type: its `TypeId` constant, which
-/// is its position in this list, and the name that source code uses for it.
+/// is its position in this list, the name that source code uses for it, and the suffix of its number literals.
 macro_rules! define_primitive_types {
-    ($($variant:ident => $constant:ident, $name:literal;)+) => {
+    ($($variant:ident => $constant:ident, $name:literal, $suffix:expr;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum PrimitiveType {
             $($variant),+
@@ -32,6 +32,14 @@ macro_rules! define_primitive_types {
                     $(Self::$variant => $name),+
                 }
             }
+
+            /// What ends a literal of the type, if it is a number type.
+            #[must_use]
+            pub const fn literal_suffix(self) -> Option<&'static str> {
+                match self {
+                    $(Self::$variant => $suffix),+
+                }
+            }
         }
 
         impl TypeId {
@@ -41,29 +49,37 @@ macro_rules! define_primitive_types {
 }
 
 define_primitive_types! {
-    Void => VOID, "Void";
-    Bool => BOOL, "Bool";
-    I8 => I8, "Int8";
-    I16 => I16, "Int16";
-    I32 => I32, "Int32";
-    I64 => I64, "Int64";
-    I128 => I128, "Int128";
-    U8 => U8, "Word8";
-    U16 => U16, "Word16";
-    U32 => U32, "Word32";
-    U64 => U64, "Word64";
-    U128 => U128, "Word128";
-    F32 => F32, "Float32";
-    F64 => F64, "Float64";
-    Char => CHAR, "Char";
-    String => STRING, "String";
+    Void => VOID, "Void", None;
+    Bool => BOOL, "Bool", None;
+    I8 => I8, "Int8", Some("i8");
+    I16 => I16, "Int16", Some("i16");
+    I32 => I32, "Int32", Some("i32");
+    I64 => I64, "Int64", Some("i64");
+    I128 => I128, "Int128", Some("i128");
+    U8 => U8, "Word8", Some("u8");
+    U16 => U16, "Word16", Some("u16");
+    U32 => U32, "Word32", Some("u32");
+    U64 => U64, "Word64", Some("u64");
+    U128 => U128, "Word128", Some("u128");
+    F32 => F32, "Float32", Some("f32");
+    F64 => F64, "Float64", Some("f64");
+    Char => CHAR, "Char", None;
+    String => STRING, "String", None;
 }
 
 impl PrimitiveType {
+    /// The number type whose literals end in `suffix`.
+    #[must_use]
+    pub fn from_literal_suffix(suffix: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|primitive_type: &Self| primitive_type.literal_suffix() == Some(suffix))
+    }
+
     /// Whether this is an integer or floating-point type.
     #[must_use]
     pub const fn is_numeric(self) -> bool {
-        !matches!(self, Self::Void | Self::Bool | Self::Char | Self::String)
+        self.literal_suffix().is_some()
     }
 
     #[must_use]
@@ -298,6 +314,16 @@ impl EnumDef {
         self.variants.as_slice()
     }
 
+    /// The variant that `variant_index` of this enum stands for.
+    ///
+    /// # Panics
+    ///
+    /// If the index is that of another enum, which has more variants.
+    #[must_use]
+    pub fn variant_at(&self, variant_index: VariantIndex) -> &VariantDef {
+        &self.variants[usize::from(variant_index.0)]
+    }
+
     /// The variants in order, each with which variant it is.
     pub fn indexed_variants(&self) -> impl Iterator<Item = (VariantIndex, &VariantDef)> {
         (0..=u16::MAX).map(VariantIndex).zip(&self.variants)
@@ -409,6 +435,17 @@ impl TypeKind {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn test_a_literal_suffix_leads_back_to_its_type() {
+        for primitive_type in PrimitiveType::ALL {
+            if let Some(suffix) = primitive_type.literal_suffix() {
+                assert_eq!(PrimitiveType::from_literal_suffix(suffix), Some(primitive_type));
+            }
+        }
+        assert_eq!(PrimitiveType::from_literal_suffix(""), None);
+        assert_eq!(PrimitiveType::from_literal_suffix("i7"), None);
+    }
 
     #[test]
     fn test_primitive_types_are_numbered_in_order_with_distinct_names() {

@@ -1,7 +1,7 @@
 //! Interpretation of the text of numeric literals and escape sequences.
 
 use crate::error::ParseErrorKind;
-use carbide_types::{LiteralValue, SourceWord};
+use carbide_types::{LiteralValue, PrimitiveType, SourceWord};
 use smol_str::SmolStr;
 use std::num::ParseIntError;
 use std::str::Chars;
@@ -104,22 +104,32 @@ impl NumberLiteral {
 
     pub(crate) fn parse(word: &str) -> Result<LiteralValue, ParseErrorKind> {
         let parts: SplitNumber<'_> = SplitNumber::split(word).ok_or_else(|| ParseErrorKind::malformed_number(word))?;
-        let literal: Option<LiteralValue> = match parts.suffix {
-            "" => return Err(ParseErrorKind::MissingNumberSuffix(SmolStr::new(word))),
-            "f32" if parts.radix == DECIMAL => parts.float::<f32>().map(LiteralValue::F32),
-            "f64" if parts.radix == DECIMAL => parts.float::<f64>().map(LiteralValue::F64),
+        if parts.suffix.is_empty() {
+            return Err(ParseErrorKind::MissingNumberSuffix(SmolStr::new(word)));
+        }
+        let literal: Option<LiteralValue> = match PrimitiveType::from_literal_suffix(parts.suffix) {
+            Some(PrimitiveType::F32) if parts.radix == DECIMAL => parts.float::<f32>().map(LiteralValue::F32),
+            Some(PrimitiveType::F64) if parts.radix == DECIMAL => parts.float::<f64>().map(LiteralValue::F64),
             _ if parts.shape == NumberShape::Fractional => return Err(ParseErrorKind::malformed_number(word)),
-            "i8" => parts.integer(i8::from_str_radix).map(LiteralValue::I8),
-            "i16" => parts.integer(i16::from_str_radix).map(LiteralValue::I16),
-            "i32" => parts.integer(i32::from_str_radix).map(LiteralValue::I32),
-            "i64" => parts.integer(i64::from_str_radix).map(LiteralValue::I64),
-            "i128" => parts.integer(i128::from_str_radix).map(LiteralValue::I128),
-            "u8" => parts.integer(u8::from_str_radix).map(LiteralValue::U8),
-            "u16" => parts.integer(u16::from_str_radix).map(LiteralValue::U16),
-            "u32" => parts.integer(u32::from_str_radix).map(LiteralValue::U32),
-            "u64" => parts.integer(u64::from_str_radix).map(LiteralValue::U64),
-            "u128" => parts.integer(u128::from_str_radix).map(LiteralValue::U128),
-            _ => return Err(ParseErrorKind::malformed_number(word)),
+            Some(PrimitiveType::I8) => parts.integer(i8::from_str_radix).map(LiteralValue::I8),
+            Some(PrimitiveType::I16) => parts.integer(i16::from_str_radix).map(LiteralValue::I16),
+            Some(PrimitiveType::I32) => parts.integer(i32::from_str_radix).map(LiteralValue::I32),
+            Some(PrimitiveType::I64) => parts.integer(i64::from_str_radix).map(LiteralValue::I64),
+            Some(PrimitiveType::I128) => parts.integer(i128::from_str_radix).map(LiteralValue::I128),
+            Some(PrimitiveType::U8) => parts.integer(u8::from_str_radix).map(LiteralValue::U8),
+            Some(PrimitiveType::U16) => parts.integer(u16::from_str_radix).map(LiteralValue::U16),
+            Some(PrimitiveType::U32) => parts.integer(u32::from_str_radix).map(LiteralValue::U32),
+            Some(PrimitiveType::U64) => parts.integer(u64::from_str_radix).map(LiteralValue::U64),
+            Some(PrimitiveType::U128) => parts.integer(u128::from_str_radix).map(LiteralValue::U128),
+            Some(
+                PrimitiveType::Void
+                | PrimitiveType::Bool
+                | PrimitiveType::F32
+                | PrimitiveType::F64
+                | PrimitiveType::Char
+                | PrimitiveType::String,
+            )
+            | None => return Err(ParseErrorKind::malformed_number(word)),
         };
         literal.ok_or_else(|| ParseErrorKind::number_out_of_range(word))
     }

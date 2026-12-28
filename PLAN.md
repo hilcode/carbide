@@ -89,6 +89,10 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 ### Milestone 5: Standalone Environment (`carbide_cli`, `carbide_vm`)
 **Focus**: Checking and running `.cb` programs from the command line.
 
+- **Decisions** (made while implementing; see DESIGN.md §3.1 and §7):
+  - Infinities and `NaN` are literals with names (`Float64_INFINITY`, `-Float32_INFINITY`, `Float64_NAN`), so that every result can be printed in Carbide syntax.
+  - What counts as unprintable is in `carbide_types`, shared by the error messages of the CLI, the value printer of the VM, and the rules for names, which reject such characters. It follows Unicode's `Default_Ignorable_Code_Point` property, taken from `icu_properties`.
+  - The command line is parsed with `clap`, which also provides help and version output.
 - **Scope**:
   - `carbide check` and `carbide run`.
   - `TypeId`-driven printer for the result of `main`.
@@ -144,7 +148,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Validation lives in `carbide_ast`, not `carbide_checker`, so that an invalid rule cannot exist: `SimplificationRule::new` is the only way to make a rule and returns a `RuleError` unless the replacement is strictly smaller than the pattern (`<`, not `<=`; rules that keep the size, such as commuting operands, are left for later). It also rejects metavariables that the replacement copies more often than the pattern holds them (a copy of a big subtree would defeat the size limit), unbound or mistyped metavariables, a replacement of another type, a lone-metavariable pattern, and `let`/`match` in rules (so a moved subtree cannot be captured by a binder). `carbide_checker` has no part in it; `Simplifier` takes only rules.
   - Every rewrite, standard or user-defined, strictly shrinks the tree, so simplification must end and `Simplifier` needs no pass limit. It is a single bottom-up pass: the nodes that a rule builds are reduced right away, so no second pass is needed.
   - Simplification keeps the logical meaning of an expression, not floating-point quirks (`NaN`, infinities, the sign of zero); see DESIGN.md §5.5.
-  - Constant folding gives the result that running the expression would (the VM and the simplifier share `CheckedInteger`, so `MIN % -1` is `0` in both). It leaves alone anything that would fail at run time, and float results that are not finite, since a literal cannot spell them.
+  - Constant folding gives the result that running the expression would (the VM and the simplifier share `CheckedInteger`, so `MIN % -1` is `0` in both). It leaves alone anything that would fail at run time.
 - **Scope**:
   - Built-in algebraic reduction rules (identities, absorption, constant folding).
   - User-defined domain simplification rule registration.
@@ -209,6 +213,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 
 ## To Consider Later
 
+- **Configurable error widths**: an error shows at most 160 columns of its message and 160 of a source line.
 - **Precompiled bytecode**: a host must be able to ship bytecode and `carbide_vm` without the front end. This needs a serialized form of `Program` with a format version, and validation when one is loaded, because the VM trusts its programs: it panics on an invalid one, and only debug builds check the stack limits. The type information that is needed to read results must be saved with the program, and so must its `SourceMap` if runtime errors are to show where they happened.
 - **Benchmarking the cost of dropping values**: dropping the last copy of a struct or enum value walks the values that it holds, so that deeply nested values are dropped without recursion, and this is done for small flat values too. When the VM benchmarks are written (DESIGN.md §10), measure what this costs, because genetic programming runs a great many evaluations.
 - **Recursion** (DESIGN.md §3.7).
@@ -219,7 +224,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 - **Key lookups without cloning**: `get`, `contains`, and `remove` on a map or set clone the key into an `OrderedValue` before looking it up. Borrowed lookup would avoid that, if profiling shows it matters.
 - **Recursive types through collections** (DESIGN.md §3.8): `(struct Node (children (List Node)))` is rejected today.
 - **Type names in rule errors**: `RuleError` shows types as `{:?}` of a `TypeId`, which prints an opaque number. Once a rule comes from a domain file (Milestone 11) and a type registry is at hand, the messages should name the types.
-- **Error handling**: errors in `carbide_ast` and `carbide_types` carry raw values, so a message shows `NodePosition(3)` through `{:?}`. Once the errors of every crate are rendered for users (Milestone 5), decide on one approach: a `Display` for each such value, or errors that the CLI renders with the source span and type names at hand, as for the rule errors below.
+- **Error handling**: errors in `carbide_ast` and `carbide_types` carry raw values, so a message shows `NodePosition(3)` through `{:?}`. None of these reaches a user of the CLI, so this can wait until rule errors do (Milestone 11). Then decide on one approach: a `Display` for each such value, or errors that the CLI renders with the source span and type names at hand, as for the rule errors below.
 - **Generating `let`, `match`, and non-empty collections**: generation builds structs, enums, new-types, `Option`s, and empty collections (with `Vocabulary::with_types`), but not `let`, `match` (taking an enum apart), or collections with elements.
 - **Fallibility analysis**: inferring which expressions and functions can fail, so that simplification can preserve errors (DESIGN.md §5.5).
 - **Lazy, memoized arguments**: only `and` and `or` leave an operand unevaluated; a call of a function evaluates all of its arguments first. Computing an argument on first use, and only once, would make `(f (/ 1i32 0i32))` succeed if `f` never uses its parameter. It needs no heap allocation if return values, constructor fields, and built-in operands are always computed, so that a pending argument never outlives the frame that created it. Open points: an argument that is passed on must refer back to its original slot, or it is computed twice; the static stack limits would become upper bounds rather than exact, because an argument can be computed deep inside the callee; and `map`, `fold`, and host calls must say what they compute up front.

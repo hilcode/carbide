@@ -1,5 +1,6 @@
 use crate::error::NameError;
 use crate::keyword::Keyword;
+use crate::unprintable::Unprintable;
 use crate::word::SourceWord;
 use smol_str::SmolStr;
 use std::iter::once;
@@ -45,7 +46,8 @@ impl NameRule {
     }
 
     /// Checks that the source text `name` would be read as a name, and not as something else or as several words.
-    /// Only an ASCII digit, optionally after a sign, makes a word a number, and `true` and `false` are literals.
+    /// Only an ASCII digit, optionally after a sign, makes a word a number. `true`, `false`, and the floats that have no
+    /// digits, such as `Float64_NAN` or `-Float32_INFINITY`, are literals too.
     fn check_word(name: &str) -> Result<(), NameError> {
         if name.is_empty() {
             return Err(NameError::Empty);
@@ -53,14 +55,17 @@ impl NameRule {
         if SourceWord::is_number(name) {
             return Err(NameError::Number(SmolStr::new(name)));
         }
-        if SourceWord::bool_literal(name).is_some() {
-            return Err(NameError::BoolLiteral(SmolStr::new(name)));
+        if SourceWord::named_literal(name).is_some() {
+            return Err(NameError::Literal(SmolStr::new(name)));
         }
         // A combining mark at the start would attach to whatever precedes the name.
         let leading_mark: Option<char> = name.chars().next().filter(|&first| is_combining_mark(first));
         let invalid: Option<char> = leading_mark.or_else(|| {
-            name.chars()
-                .find(|&character| !(is_xid_continue(character) || NAME_SYMBOLS.contains(character)))
+            // Some characters that may continue an identifier are invisible, such as the Hangul fillers.
+            name.chars().find(|&character| {
+                !(is_xid_continue(character) || NAME_SYMBOLS.contains(character))
+                    || Unprintable::new(character).is_some()
+            })
         });
         match invalid {
             Some(character) => Err(NameError::InvalidCharacter {
@@ -248,6 +253,33 @@ mod tests {
     }
 
     #[test]
+    fn test_no_rule_accepts_unprintable_characters_anywhere() {
+        // A combining grapheme joiner, Hangul fillers, and a Khmer inherent vowel, all of which may continue a
+        // Unicode identifier.
+        for character in ['\u{34F}', '\u{115F}', '\u{1160}', '\u{17B4}', '\u{3164}', '\u{FFA0}'] {
+            for name in [format!("A{character}"), format!("A{character}b")] {
+                let expected: NameError = NameError::InvalidCharacter {
+                    name: SmolStr::new(&name),
+                    character,
+                };
+                for rule in ALL_RULES {
+                    assert_eq!(rule.check(&name), Err(expected.clone()), "{name:?}");
+                }
+            }
+        }
+        let filler_first: NameError = NameError::InvalidCharacter {
+            name: SmolStr::new("\u{3164}a"),
+            character: '\u{3164}',
+        };
+        assert_eq!(NameRule::Word.check("\u{3164}a"), Err(filler_first));
+    }
+
+    #[test]
+    fn test_variation_selectors_may_be_in_names() {
+        assert_eq!(NameRule::Uncapitalized.check("a\u{FE0F}"), Ok(()));
+    }
+
+    #[test]
     fn test_word_rule_accepts_any_name() {
         for name in ["x", "Point", "let", "+"] {
             assert_eq!(NameRule::Word.check(name), Ok(()));
@@ -255,10 +287,10 @@ mod tests {
     }
 
     #[test]
-    fn test_no_rule_accepts_bool_literals() {
+    fn test_no_rule_accepts_literals() {
         for rule in ALL_RULES {
-            for literal in ["true", "false"] {
-                let expected: NameError = NameError::BoolLiteral(SmolStr::new(literal));
+            for literal in ["true", "false", "Float64_NAN", "-Float32_INFINITY"] {
+                let expected: NameError = NameError::Literal(SmolStr::new(literal));
                 assert_eq!(rule.check(literal), Err(expected));
             }
         }

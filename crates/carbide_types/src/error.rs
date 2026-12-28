@@ -10,7 +10,7 @@ pub enum NameError {
     #[error("`{0}` is a number, not a name")]
     Number(SmolStr),
     #[error("`{0}` is a literal, not a name")]
-    BoolLiteral(SmolStr),
+    Literal(SmolStr),
     #[error("Name `{name}` contains the invalid character {character:?}")]
     InvalidCharacter { name: SmolStr, character: char },
     #[error("Name `{0}` must start with an uppercase letter")]

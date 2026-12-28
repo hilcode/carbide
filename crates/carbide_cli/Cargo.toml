@@ -7,3 +7,12 @@ license.workspace = true
 [[bin]]
 name = "carbide"
 path = "src/main.rs"
+
+[dependencies]
+carbide_checker.workspace = true
+carbide_compiler.workspace = true
+carbide_parser.workspace = true
+carbide_types.workspace = true
+carbide_vm.workspace = true
+clap.workspace = true
+unicode-width.workspace = true

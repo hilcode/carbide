@@ -262,8 +262,8 @@ impl<'source> Lexer<'source> {
     }
 
     fn classify_word(word: &str) -> Result<Token, ParseErrorKind> {
-        match SourceWord::bool_literal(word) {
-            Some(value) => Ok(Token::Atom(Atom::Literal(LiteralValue::Bool(value)))),
+        match SourceWord::named_literal(word) {
+            Some(literal) => Ok(Token::Atom(Atom::Literal(literal))),
             None if SourceWord::is_number(word) => {
                 NumberLiteral::parse(word).map(|literal: LiteralValue| Token::Atom(Atom::Literal(literal)))
             }

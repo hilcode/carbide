@@ -17,9 +17,7 @@ impl Compiler {
     /// If there is no function of that name, or if it has parameters.
     pub fn compile(module: &Module, entry_name: &FunctionName) -> Result<Program, CompileError> {
         let entry: &FunctionDefinition = module
-            .functions()
-            .iter()
-            .find(|function: &&FunctionDefinition| function.name() == entry_name)
+            .function(entry_name)
             .ok_or_else(|| CompileError::EntryFunctionNotFound(entry_name.clone()))?;
         if !entry.signature().parameters().is_empty() {
             return Err(CompileError::EntryFunctionHasParameters {

@@ -851,7 +851,7 @@ mod tests {
             let source: String = format!("(function f () Int32 {word})");
             let kind: ParseErrorKind = ParseErrorKind::InvalidFieldAccess {
                 word: word.into(),
-                reason: NameError::BoolLiteral(literal.into()),
+                reason: NameError::Literal(literal.into()),
             };
             ParseError::assert_in(&source, &kind, column);
         }

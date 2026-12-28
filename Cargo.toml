@@ -19,12 +19,16 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 carbide_ast = { path = "crates/carbide_ast" }
 carbide_checker = { path = "crates/carbide_checker" }
+carbide_compiler = { path = "crates/carbide_compiler" }
 carbide_parser = { path = "crates/carbide_parser" }
 carbide_tree = { path = "crates/carbide_tree" }
 carbide_types = { path = "crates/carbide_types" }
 carbide_vm = { path = "crates/carbide_vm" }
+clap = { version = "4.6", features = ["derive"] }
+icu_properties = "2.4"
 smol_str = "0.3"
 smallvec = "1.13"
 thiserror = "2.0"
 unicode-ident = "1.0"
 unicode-normalization = "0.1"
+unicode-width = "0.2"
