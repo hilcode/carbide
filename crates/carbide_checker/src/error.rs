@@ -1,8 +1,8 @@
-use crate::builtin_signature::BuiltinSignature;
 use carbide_ast::{Callee, VariableName};
 use carbide_parser::{ConstructorName, QualifiedVariant};
 use carbide_types::{
-    Arity, Builtin, EnumName, FieldName, FunctionName, Span, StructName, TypeName, VariantIndex, VariantName,
+    Arity, EnumName, FieldName, FunctionName, Span, SpecialForm, StructName, TypeConstructor, TypeName, TypeSpelling,
+    VariantIndex, VariantName,
 };
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use thiserror::Error;
@@ -67,7 +67,17 @@ pub enum CheckErrorKind {
     #[error("Function `{0}` is already defined")]
     DuplicateFunction(FunctionName),
     #[error("`{0}` is a built-in function and cannot be defined again")]
-    BuiltinRedefinition(Builtin),
+    BuiltinRedefinition(FunctionName),
+    #[error("`{0}` is a built-in type and cannot be defined again")]
+    BuiltinTypeRedefinition(TypeConstructor),
+    #[error("Type `{0}` takes no type arguments")]
+    NotATypeConstructor(TypeName),
+    #[error("Wrong number of type arguments for `{type_constructor}`: expected {expected}, found {found}")]
+    TypeArgumentCount {
+        type_constructor: TypeConstructor,
+        expected: Arity,
+        found: Arity,
+    },
     #[error("Function `{function_name}` has the parameter `{parameter_name}` more than once")]
     DuplicateParameter {
         function_name: FunctionName,
@@ -108,20 +118,38 @@ pub enum CheckErrorKind {
         found: Arity,
     },
     #[error("Expected type `{expected}`, found `{found}`")]
-    TypeMismatch { expected: TypeName, found: TypeName },
+    TypeMismatch {
+        expected: TypeSpelling,
+        found: TypeSpelling,
+    },
     #[error("Type `{0}` is not a struct, so it has no fields")]
-    NotAStruct(TypeName),
+    NotAStruct(TypeSpelling),
     #[error("Struct `{struct_name}` has no field `{field_name}`")]
     UnknownField {
         struct_name: StructName,
         field_name: FieldName,
     },
-    #[error(
-        "Built-in function `{builtin}` needs {}, found {}",
-        BuiltinSignature::describe_operands(*.builtin),
-        CheckErrorKind::quoted_list(.found)
-    )]
-    InvalidOperands { builtin: Builtin, found: Vec<TypeName> },
+    #[error("Built-in function `{function}` needs {requirement}, found {}", CheckErrorKind::quoted_list(.found))]
+    InvalidOperands {
+        function: Callee,
+        requirement: &'static str,
+        found: Vec<TypeSpelling>,
+    },
+    #[error("`(empty Type)` needs a `List`, `Map`, or `Set` type, found `{0}`")]
+    NotACollectionType(TypeSpelling),
+    #[error("`{constructor}` matches an `Option`, but the value has type `{found}`")]
+    NotAnOption {
+        constructor: ConstructorName,
+        found: TypeSpelling,
+    },
+    #[error("`{form}` needs {requirement}, found `{found}`")]
+    NotIterable {
+        form: SpecialForm,
+        requirement: &'static str,
+        found: TypeSpelling,
+    },
+    #[error("`{0}` cannot be given to `List::map` or to a `fold`")]
+    NotApplicable(FunctionName),
     #[error("A `match` needs at least one arm")]
     NoMatchArms,
     #[error("This `match` arm is unreachable, because the arms before it match every value that it matches")]
@@ -141,10 +169,10 @@ impl CheckErrorKind {
     }
 
     /// The names in a list such as "`Int32`, `Bool`".
-    fn quoted_list(type_names: &[TypeName]) -> String {
-        let quoted: Vec<String> = type_names
+    fn quoted_list(types: &[TypeSpelling]) -> String {
+        let quoted: Vec<String> = types
             .iter()
-            .map(|type_name: &TypeName| format!("`{type_name}`"))
+            .map(|spelling: &TypeSpelling| format!("`{spelling}`"))
             .collect();
         quoted.join(", ")
     }

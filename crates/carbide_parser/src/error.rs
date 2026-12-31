@@ -1,4 +1,5 @@
 use crate::syntax::QualifiedVariant;
+use carbide_types::FoldKind;
 use carbide_types::NameError;
 use carbide_types::Span;
 use smol_str::SmolStr;
@@ -68,6 +69,7 @@ pub enum ExpectedForm {
     FunctionOrConstructor,
     ConstructorName,
     Pattern,
+    TypeConstructorName,
 }
 
 impl Display for ExpectedForm {
@@ -87,6 +89,7 @@ impl Display for ExpectedForm {
             Self::FunctionOrConstructor => "a function or constructor name",
             Self::ConstructorName => "a constructor name",
             Self::Pattern => "a pattern",
+            Self::TypeConstructorName => "the name of a type constructor",
         })
     }
 }
@@ -106,6 +109,13 @@ pub enum FormUsage {
     If,
     Match,
     Arm,
+    AppliedType,
+    List,
+    Empty,
+    OptionSome,
+    OptionNone,
+    Map,
+    Fold(FoldKind),
 }
 
 impl Display for FormUsage {
@@ -123,6 +133,15 @@ impl Display for FormUsage {
             Self::If => "(if condition consequent alternative)",
             Self::Match => "(match scrutinee (pattern body)...)",
             Self::Arm => "(pattern body)",
+            Self::AppliedType => "(Constructor Type...)",
+            Self::List => "(list element...)",
+            Self::Empty => "(empty Type)",
+            Self::OptionSome => "(Option::Some value)",
+            Self::OptionNone => "(Option::None Type)",
+            Self::Map => "(List::map function list)",
+            Self::Fold(FoldKind::List) => "(List::fold function initial list)",
+            Self::Fold(FoldKind::Set) => "(Set::fold function initial set)",
+            Self::Fold(FoldKind::Map) => "(Map::fold function initial map)",
         })
     }
 }
@@ -186,6 +205,8 @@ pub enum ParseErrorKind {
 
     #[error("`{0}` is qualified, but an unqualified name is required here")]
     QualifiedName(QualifiedVariant),
+    #[error("`{0}` is a built-in function, and cannot be used here")]
+    BuiltinAsName(String),
 }
 
 impl ParseErrorKind {
@@ -210,6 +231,7 @@ mod tests {
     use super::FormUsage;
     use super::ParseError;
     use super::ParseErrorKind;
+    use carbide_types::FoldKind;
     use carbide_types::SourcePosition;
     use carbide_types::Span;
 
@@ -243,7 +265,7 @@ mod tests {
 
     #[test]
     fn test_expected_form_messages() {
-        let cases: [(ExpectedForm, &str); 14] = [
+        let cases: [(ExpectedForm, &str); 15] = [
             (
                 ExpectedForm::Definition,
                 "a `new-type`, `struct`, `enum`, or `function` definition",
@@ -261,6 +283,7 @@ mod tests {
             (ExpectedForm::FunctionOrConstructor, "a function or constructor name"),
             (ExpectedForm::ConstructorName, "a constructor name"),
             (ExpectedForm::Pattern, "a pattern"),
+            (ExpectedForm::TypeConstructorName, "the name of a type constructor"),
         ];
         for (value, text) in cases {
             assert_eq!(value.to_string(), text);
@@ -269,7 +292,7 @@ mod tests {
 
     #[test]
     fn test_form_usage_messages() {
-        let cases: [(FormUsage, &str); 12] = [
+        let cases: [(FormUsage, &str); 21] = [
             (FormUsage::NewType, "(new-type Name Type)"),
             (FormUsage::Struct, "(struct Name (field Type)...)"),
             (FormUsage::Field, "(field Type)"),
@@ -285,6 +308,15 @@ mod tests {
             (FormUsage::If, "(if condition consequent alternative)"),
             (FormUsage::Match, "(match scrutinee (pattern body)...)"),
             (FormUsage::Arm, "(pattern body)"),
+            (FormUsage::AppliedType, "(Constructor Type...)"),
+            (FormUsage::List, "(list element...)"),
+            (FormUsage::Empty, "(empty Type)"),
+            (FormUsage::OptionSome, "(Option::Some value)"),
+            (FormUsage::OptionNone, "(Option::None Type)"),
+            (FormUsage::Map, "(List::map function list)"),
+            (FormUsage::Fold(FoldKind::List), "(List::fold function initial list)"),
+            (FormUsage::Fold(FoldKind::Set), "(Set::fold function initial set)"),
+            (FormUsage::Fold(FoldKind::Map), "(Map::fold function initial map)"),
         ];
         for (value, text) in cases {
             assert_eq!(value.to_string(), text);

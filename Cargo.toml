@@ -26,6 +26,7 @@ carbide_types = { path = "crates/carbide_types" }
 carbide_vm = { path = "crates/carbide_vm" }
 clap = { version = "4.6", features = ["derive"] }
 icu_properties = "2.4"
+imbl = "7.0"
 smol_str = "0.3"
 smallvec = "1.13"
 thiserror = "2.0"

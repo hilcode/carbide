@@ -12,6 +12,7 @@ use crate::lexer::FieldChain;
 use crate::span::Spanned;
 use crate::symbol::NameOrConstructor;
 use crate::symbol::Symbol;
+use crate::syntax::CalleeName;
 use crate::syntax::ConstructorName;
 use crate::syntax::Definition;
 use crate::syntax::DefinitionTree;
@@ -27,6 +28,7 @@ use crate::syntax::Parameter;
 use crate::syntax::Pattern;
 use crate::syntax::PatternKind;
 use crate::syntax::StructDeclaration;
+use crate::syntax::TypeExpression;
 use crate::syntax::VariantDeclaration;
 use crate::tree::Expansion;
 use carbide_ast::VariableName;
@@ -40,7 +42,7 @@ use carbide_types::Span;
 use carbide_types::StructName;
 use carbide_types::TypeName;
 use carbide_types::VariantName;
-use carbide_types::{EnumName, LiteralValue};
+use carbide_types::{EnumName, FoldKind, LiteralValue, OptionVariant, SpecialForm};
 
 impl DefinitionTree {
     /// Parses a whole source text, stopping at the first error. Source text may nest as deeply as memory allows.
@@ -93,7 +95,7 @@ impl NewTypeDeclaration {
             return Err(form.malformed(FormUsage::NewType));
         };
         let name: Spanned<NewTypeName> = name.name(ExpectedForm::NewTypeName)?;
-        Ok(Self::new(name, wrapped_type.type_name()?))
+        Ok(Self::new(name, TypeExpression::parse(*wrapped_type)?))
     }
 }
 
@@ -116,7 +118,10 @@ impl FieldDeclaration {
     fn parse(form: Form<'_>) -> Result<Spanned<Self>, ParseError> {
         let [name, declared_type]: [Form<'_>; 2] = form.list_of(FormUsage::Field)?;
         let name: Spanned<FieldName> = name.name(ExpectedForm::FieldName)?;
-        Ok(Spanned::new(Self::new(name, declared_type.type_name()?), form.span()))
+        Ok(Spanned::new(
+            Self::new(name, TypeExpression::parse(declared_type)?),
+            form.span(),
+        ))
     }
 }
 
@@ -141,9 +146,9 @@ impl VariantDeclaration {
             return Err(form.malformed(FormUsage::Variant));
         };
         let name: Spanned<VariantName> = name.name(ExpectedForm::VariantName)?;
-        let payload_types: Vec<Spanned<TypeName>> = payload_types
+        let payload_types: Vec<TypeExpression> = payload_types
             .into_iter()
-            .map(Form::type_name)
+            .map(TypeExpression::parse)
             .collect::<Result<_, _>>()?;
         Ok(Spanned::new(Self::new(name, payload_types), form.span()))
     }
@@ -160,7 +165,7 @@ impl FunctionDeclaration {
             .into_iter()
             .map(Parameter::parse)
             .collect::<Result<_, _>>()?;
-        let return_type: Spanned<TypeName> = return_type.type_name()?;
+        let return_type: TypeExpression = TypeExpression::parse(*return_type)?;
         Ok(Self::new(name, parameters, return_type, Expression::parse(*body)?))
     }
 }
@@ -169,7 +174,32 @@ impl Parameter {
     fn parse(form: Form<'_>) -> Result<Spanned<Self>, ParseError> {
         let [name, declared_type]: [Form<'_>; 2] = form.list_of(FormUsage::Parameter)?;
         let name: Spanned<VariableName> = name.name(ExpectedForm::ParameterName)?;
-        Ok(Spanned::new(Self::new(name, declared_type.type_name()?), form.span()))
+        Ok(Spanned::new(
+            Self::new(name, TypeExpression::parse(declared_type)?),
+            form.span(),
+        ))
+    }
+}
+
+impl TypeExpression {
+    fn parse(form: Form<'_>) -> Result<Self, ParseError> {
+        Self::build(form, Self::expand_type)
+    }
+
+    /// Interprets one form as a type, without looking inside the forms that become its arguments.
+    fn expand_type<'forms>(form: Form<'forms>) -> Result<Expansion<'forms, TypeName>, ParseError> {
+        if !matches!(form.kind(), FormKind::List) {
+            let name: Spanned<TypeName> = form.name(ExpectedForm::TypeName)?;
+            return Ok(Expansion::leaf(name.into_item(), form.span()));
+        }
+        let Some((head, arguments)): Option<(Form<'forms>, FormList<'forms>)> = form.split_head() else {
+            return Err(form.unexpected(ExpectedForm::TypeName));
+        };
+        let constructor: Spanned<TypeName> = head.name(ExpectedForm::TypeConstructorName)?;
+        if arguments.is_empty() {
+            return Err(form.malformed(FormUsage::AppliedType));
+        }
+        Ok(Expansion::new(constructor.into_item(), form.span(), arguments))
     }
 }
 
@@ -185,10 +215,16 @@ impl ExpressionKind {
         match form.kind() {
             FormKind::Atom(Atom::Literal(literal)) => Ok(Expansion::leaf(Self::Literal(literal.clone()), form.span())),
             FormKind::Atom(Atom::FieldAccess { instance, fields }) => Self::expand_field_access(instance, fields),
-            FormKind::Atom(Atom::Symbol(_)) => {
-                let kind: Self = match form.name_or_constructor::<VariableName>(ExpectedForm::VariableOrConstructor)? {
+            FormKind::Atom(Atom::Symbol(symbol)) => {
+                let symbol: Spanned<Symbol> = Spanned::new(symbol.clone(), form.span());
+                let kind: Self = match symbol.name_or_constructor::<VariableName>()? {
                     NameOrConstructor::Name(name) => Self::Variable(name.into_item()),
-                    NameOrConstructor::Constructor(constructor) => Self::Construct { constructor },
+                    NameOrConstructor::Constructor(constructor) => match constructor.item().option_variant() {
+                        // Neither variant of `Option` can be written without what follows it.
+                        Some(OptionVariant::Some) => return Err(form.malformed(FormUsage::OptionSome)),
+                        Some(OptionVariant::None) => return Err(form.malformed(FormUsage::OptionNone)),
+                        None => Self::Construct { constructor },
+                    },
                 };
                 Ok(Expansion::leaf(kind, form.span()))
             }
@@ -236,11 +272,95 @@ impl ExpressionKind {
         head: Form<'forms>,
         operands: FormList<'forms>,
     ) -> Result<Expansion<'forms, Self>, ParseError> {
-        let kind: Self = match head.name_or_constructor::<FunctionName>(ExpectedForm::FunctionOrConstructor)? {
+        let symbol: Spanned<Symbol> = head.symbol(ExpectedForm::FunctionOrConstructor)?;
+        if let Some(special_form) = symbol.item().special_form() {
+            return match special_form {
+                SpecialForm::List => Self::expand_list_literal(form, operands),
+                SpecialForm::Empty => Self::expand_empty(form, &operands),
+                SpecialForm::ListMap => Self::expand_map(form, &operands),
+                SpecialForm::ListFold => Self::expand_fold(form, FoldKind::List, &operands),
+                SpecialForm::SetFold => Self::expand_fold(form, FoldKind::Set, &operands),
+                SpecialForm::MapFold => Self::expand_fold(form, FoldKind::Map, &operands),
+            };
+        }
+        let kind: Self = match symbol.callee_or_constructor()? {
             NameOrConstructor::Name(function) => Self::Call { function },
-            NameOrConstructor::Constructor(constructor) => Self::Construct { constructor },
+            NameOrConstructor::Constructor(constructor) => match constructor.item().option_variant() {
+                Some(OptionVariant::Some) => return Self::expand_some(form, operands),
+                Some(OptionVariant::None) => return Self::expand_none(form, &operands),
+                None => Self::Construct { constructor },
+            },
         };
         Ok(Expansion::new(kind, form.span(), operands))
+    }
+
+    fn expand_list_literal<'forms>(
+        form: Form<'forms>,
+        elements: FormList<'forms>,
+    ) -> Result<Expansion<'forms, Self>, ParseError> {
+        if elements.is_empty() {
+            return Err(form.malformed(FormUsage::List));
+        }
+        Ok(Expansion::new(Self::List, form.span(), elements))
+    }
+
+    fn expand_empty<'forms>(
+        form: Form<'forms>,
+        operands: &[Form<'forms>],
+    ) -> Result<Expansion<'forms, Self>, ParseError> {
+        let [collection_type]: &[Form<'forms>] = operands else {
+            return Err(form.malformed(FormUsage::Empty));
+        };
+        let collection_type: TypeExpression = TypeExpression::parse(*collection_type)?;
+        Ok(Expansion::leaf(Self::Empty { collection_type }, form.span()))
+    }
+
+    fn expand_some<'forms>(
+        form: Form<'forms>,
+        operands: FormList<'forms>,
+    ) -> Result<Expansion<'forms, Self>, ParseError> {
+        let [_value]: &[Form<'forms>] = operands.as_slice() else {
+            return Err(form.malformed(FormUsage::OptionSome));
+        };
+        Ok(Expansion::new(Self::OptionSome, form.span(), operands))
+    }
+
+    fn expand_none<'forms>(
+        form: Form<'forms>,
+        operands: &[Form<'forms>],
+    ) -> Result<Expansion<'forms, Self>, ParseError> {
+        let [element_type]: &[Form<'forms>] = operands else {
+            return Err(form.malformed(FormUsage::OptionNone));
+        };
+        let element_type: TypeExpression = TypeExpression::parse(*element_type)?;
+        Ok(Expansion::leaf(Self::OptionNone { element_type }, form.span()))
+    }
+
+    fn expand_map<'forms>(
+        form: Form<'forms>,
+        operands: &[Form<'forms>],
+    ) -> Result<Expansion<'forms, Self>, ParseError> {
+        let [function, list]: &[Form<'forms>] = operands else {
+            return Err(form.malformed(FormUsage::Map));
+        };
+        let function: Spanned<CalleeName> = function.callee_name()?;
+        let mut children: FormList<'forms> = FormList::new();
+        children.push(*list);
+        Ok(Expansion::new(Self::Map { function }, form.span(), children))
+    }
+
+    fn expand_fold<'forms>(
+        form: Form<'forms>,
+        kind: FoldKind,
+        operands: &[Form<'forms>],
+    ) -> Result<Expansion<'forms, Self>, ParseError> {
+        let [function, initial, collection]: &[Form<'forms>] = operands else {
+            return Err(form.malformed(FormUsage::Fold(kind)));
+        };
+        let function: Spanned<CalleeName> = function.callee_name()?;
+        let mut children: FormList<'forms> = FormList::new();
+        children.extend([*initial, *collection]);
+        Ok(Expansion::new(Self::Fold { kind, function }, form.span(), children))
     }
 
     fn expand_let<'forms>(
@@ -307,8 +427,9 @@ impl PatternKind {
     fn expand<'forms>(form: Form<'forms>) -> Result<Expansion<'forms, Self>, ParseError> {
         match form.kind() {
             FormKind::Atom(Atom::Literal(_) | Atom::FieldAccess { .. }) => Err(form.unexpected(ExpectedForm::Pattern)),
-            FormKind::Atom(Atom::Symbol(_)) => {
-                let kind: Self = match form.name_or_constructor::<VariableName>(ExpectedForm::Pattern)? {
+            FormKind::Atom(Atom::Symbol(symbol)) => {
+                let symbol: Spanned<Symbol> = Spanned::new(symbol.clone(), form.span());
+                let kind: Self = match symbol.name_or_constructor::<VariableName>()? {
                     NameOrConstructor::Name(name) => Self::Binding(name.into_item()),
                     NameOrConstructor::Constructor(constructor) => Self::Constructor { constructor },
                 };
@@ -347,9 +468,12 @@ mod tests {
     use crate::syntax::PatternNode;
     use crate::syntax::QualifiedVariant;
     use crate::syntax::StructDeclaration;
+    use crate::syntax::TypeExpression;
+    use crate::syntax::TypeExpressionNode;
     use crate::syntax::VariantDeclaration;
     use carbide_ast::VariableName;
     use carbide_tree::NodeLimit;
+    use carbide_types::FoldKind;
     use carbide_types::FunctionName;
     use carbide_types::NameError;
     use carbide_types::NewTypeName;
@@ -426,7 +550,7 @@ mod tests {
                 ExpressionKind::Literal(literal) => format!("{literal:?}"),
                 ExpressionKind::Variable(name) => name.as_str().to_string(),
                 ExpressionKind::FieldAccess { field } => format!("(. {} {})", children[0], field.item().as_str()),
-                ExpressionKind::Call { function } => SExpression::list(function.item().as_str(), &children),
+                ExpressionKind::Call { function } => SExpression::list(&function.item().to_string(), &children),
                 ExpressionKind::Construct { constructor } => {
                     SExpression::list(&constructor.item().to_string(), &children)
                 }
@@ -439,6 +563,21 @@ mod tests {
                     format!("(let ({}) {})", written.join(" "), children.last().unwrap())
                 }
                 ExpressionKind::If => SExpression::list("if", &children),
+                ExpressionKind::List => SExpression::list("list", &children),
+                ExpressionKind::Empty { collection_type } => {
+                    SExpression::list("empty", &[collection_type.root().show()])
+                }
+                ExpressionKind::OptionSome => SExpression::list("Option::Some", &children),
+                ExpressionKind::OptionNone { element_type } => {
+                    SExpression::list("Option::None", &[element_type.root().show()])
+                }
+                ExpressionKind::Map { function } => {
+                    SExpression::list("List::map", &[vec![function.item().to_string()], children].concat())
+                }
+                ExpressionKind::Fold { kind, function } => {
+                    let form: String = kind.form().to_string();
+                    SExpression::list(&form, &[vec![function.item().to_string()], children].concat())
+                }
                 ExpressionKind::Match { arms } => {
                     let written: Vec<String> = arms
                         .iter()
@@ -447,6 +586,17 @@ mod tests {
                         .collect();
                     SExpression::list("match", &[vec![children[0].clone()], written].concat())
                 }
+            }
+        }
+    }
+
+    impl TypeExpressionNode<'_> {
+        fn show(self) -> String {
+            let arguments: Vec<String> = self.children().map(TypeExpressionNode::show).collect();
+            if arguments.is_empty() {
+                self.kind().to_string()
+            } else {
+                SExpression::list(&self.kind().to_string(), &arguments)
             }
         }
     }
@@ -526,7 +676,7 @@ mod tests {
         ] {
             let declaration: NewTypeDeclaration =
                 expect_shape!(Definition::only_one_in(source), Definition::NewType(declaration) => declaration);
-            assert_eq!(declaration.wrapped_type().item(), &expected);
+            assert_eq!(declaration.wrapped_type().root().kind(), &expected);
         }
         let declaration: Definition = Definition::only_one_in("(new-type Uuid String)");
         let name: NewTypeName =
@@ -545,12 +695,8 @@ mod tests {
             FormDescription::Literal,
             11,
         );
-        ParseError::assert_expected_in(
-            "(new-type A (value Int32))",
-            ExpectedForm::TypeName,
-            FormDescription::List,
-            13,
-        );
+        let lowercase_constructor: ParseErrorKind = ParseErrorKind::Name(NameError::NotCapitalized("value".into()));
+        ParseError::assert_in("(new-type A (value Int32))", &lowercase_constructor, 14);
         let lowercase: ParseErrorKind = ParseErrorKind::Name(NameError::NotCapitalized("a".into()));
         ParseError::assert_in("(new-type a Int32)", &lowercase, 11);
         let keyword: ParseErrorKind = ParseErrorKind::Name(NameError::NotCapitalized("new-type".into()));
@@ -587,7 +733,10 @@ mod tests {
                 .iter()
                 .map(|field: &Spanned<FieldDeclaration>| {
                     let field: &FieldDeclaration = field.item();
-                    (field.name().item().as_str(), field.declared_type().item().clone())
+                    (
+                        field.name().item().as_str(),
+                        field.declared_type().root().kind().clone(),
+                    )
                 })
                 .collect();
             assert_eq!(actual, expected);
@@ -611,7 +760,7 @@ mod tests {
             .collect();
         assert_eq!(variants, vec![("Circle", 1), ("Rectangle", 2), ("Point", 0)]);
         assert_eq!(
-            declaration.variants()[0].item().payload_types()[0].item(),
+            declaration.variants()[0].item().payload_types()[0].root().kind(),
             &TypeName::new("Float64").unwrap()
         );
     }
@@ -633,17 +782,17 @@ mod tests {
         let function: FunctionDeclaration =
             FunctionDeclaration::only_one_in("(function add ((a Int32) (b Void)) Point a)");
         assert_eq!(function.name().item(), &FunctionName::new("add").unwrap());
-        assert_eq!(function.return_type().item(), &TypeName::new("Point").unwrap());
+        assert_eq!(function.return_type().root().kind(), &TypeName::new("Point").unwrap());
         assert_eq!(
             function.parameters()[0].item().name().item(),
             &VariableName::new("a").unwrap()
         );
         assert_eq!(
-            function.parameters()[0].item().declared_type().item(),
+            function.parameters()[0].item().declared_type().root().kind(),
             &TypeName::new("Int32").unwrap()
         );
         assert_eq!(
-            function.parameters()[1].item().declared_type().item(),
+            function.parameters()[1].item().declared_type().root().kind(),
             &TypeName::new("Void").unwrap()
         );
         assert_eq!(function.body().root().show(), "a");
@@ -747,6 +896,15 @@ mod tests {
             let source: String = format!("(function f () Int32 {body})");
             ParseError::assert_in(&source, &ParseErrorKind::Name(NameError::Reserved("if".into())), column);
         }
+    }
+
+    #[test]
+    fn test_a_built_in_function_is_not_a_variable() {
+        let kind: ParseErrorKind = ParseErrorKind::BuiltinAsName("List::size".into());
+        ParseError::assert_in("(function f () Int32 List::size)", &kind, 22);
+        ParseError::assert_in("(function f () Int32 (let ((List::size 1i32)) 1i32))", &kind, 29);
+        let form: ParseErrorKind = ParseErrorKind::BuiltinAsName("List::map".into());
+        ParseError::assert_in("(function f () Int32 (List::map List::map xs))", &form, 33);
     }
 
     #[test]
@@ -1025,11 +1183,12 @@ mod tests {
             12,
         );
         ParseError::assert_expected_in(
-            "(struct A (x (List Int32)))",
-            ExpectedForm::TypeName,
+            "(struct A (x ((List) Int32)))",
+            ExpectedForm::TypeConstructorName,
             FormDescription::List,
-            14,
+            15,
         );
+        ParseError::assert_malformed_in("(struct A (x (List)))", FormUsage::AppliedType, 14);
         ParseError::assert_expected_in(
             "(enum A (B 1i32))",
             ExpectedForm::TypeName,
@@ -1132,7 +1291,7 @@ mod tests {
 
     #[test]
     fn test_builtin_names_are_not_reserved() {
-        for body in ["(+ a b)", "(== a b)", "(map sqrt values)", "(Option::Some a)"] {
+        for body in ["(+ a b)", "(== a b)", "(List::map sqrt values)", "(Option::Some a)"] {
             assert_eq!(Expression::shown(body), body);
         }
         for source in [
@@ -1159,6 +1318,82 @@ mod tests {
                 let _parsed_damaged: Result<DefinitionTree, ParseError> =
                     DefinitionTree::parse(&format!("{head}{inserted}{tail}"));
             }
+        }
+    }
+
+    #[test]
+    fn test_types_that_a_type_constructor_makes() {
+        for written in [
+            "(List Int32)",
+            "(Set (List Char))",
+            "(Option Point)",
+            "(Map String (List (Option Float64)))",
+        ] {
+            let function: FunctionDeclaration =
+                FunctionDeclaration::only_one_in(&format!("(function f () {written} 1i32)"));
+            assert_eq!(function.return_type().root().show(), written);
+        }
+        let declaration: StructDeclaration = StructDeclaration::only_one_in("(struct Node (children (List Node)))");
+        let declared_type: &TypeExpression = declaration.fields()[0].item().declared_type();
+        assert_eq!(declared_type.root().span(), Span::on_first_line(24, 35));
+    }
+
+    #[test]
+    fn test_types_nest_without_limit() {
+        let written: String = format!("{}Int32{}", "(List ".repeat(100_000), ")".repeat(100_000));
+        let function: FunctionDeclaration =
+            FunctionDeclaration::only_one_in(&format!("(function f () {written} 1i32)"));
+        assert_eq!(function.return_type().nodes().count(), 100_001);
+    }
+
+    #[test]
+    fn test_collection_and_option_expressions() {
+        for (source, shown) in [
+            ("(list a)", "(list a)"),
+            ("(list a b (list c))", "(list a b (list c))"),
+            ("(empty (Map Int32 (Set Char)))", "(empty (Map Int32 (Set Char)))"),
+            ("(Option::Some x)", "(Option::Some x)"),
+            ("(Option::None (List Int32))", "(Option::None (List Int32))"),
+            ("(List::map double xs)", "(List::map double xs)"),
+            ("(List::map List::size xs)", "(List::map List::size xs)"),
+            ("(List::fold + zero xs)", "(List::fold + zero xs)"),
+        ] {
+            assert_eq!(Expression::shown(source), shown);
+        }
+    }
+
+    #[test]
+    fn test_malformed_collection_and_option_expressions() {
+        for (body, usage) in [
+            ("(list)", FormUsage::List),
+            ("(empty)", FormUsage::Empty),
+            ("(empty Int32 Int32)", FormUsage::Empty),
+            ("(Option::Some)", FormUsage::OptionSome),
+            ("(Option::Some a b)", FormUsage::OptionSome),
+            ("Option::Some", FormUsage::OptionSome),
+            ("(Option::None)", FormUsage::OptionNone),
+            ("(Option::None a b)", FormUsage::OptionNone),
+            ("Option::None", FormUsage::OptionNone),
+            ("(List::map f)", FormUsage::Map),
+            ("(List::map f a b)", FormUsage::Map),
+            ("(List::fold f a)", FormUsage::Fold(FoldKind::List)),
+            ("(Set::fold f a b c)", FormUsage::Fold(FoldKind::Set)),
+            ("(Map::fold f a)", FormUsage::Fold(FoldKind::Map)),
+        ] {
+            ParseError::assert_malformed_in(&format!("(function f () Int32 {body})"), usage, 22);
+        }
+    }
+
+    #[test]
+    fn test_errors_in_the_parts_of_collection_forms_are_propagated() {
+        for (body, expected, column) in [
+            ("(empty 1i32)", ExpectedForm::TypeName, 29),
+            ("(Option::None 1i32)", ExpectedForm::TypeName, 36),
+            ("(List::map 1i32 a)", ExpectedForm::FunctionName, 33),
+            ("(List::fold 1i32 a b)", ExpectedForm::FunctionName, 34),
+        ] {
+            let source: String = format!("(function f () Int32 {body})");
+            ParseError::assert_expected_in(&source, expected, FormDescription::Literal, column);
         }
     }
 }

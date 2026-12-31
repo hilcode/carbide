@@ -1,12 +1,15 @@
+use crate::collection_type::CollectionType;
 use crate::emitter::Emitter;
 use crate::local_scope::LocalScope;
+use crate::loop_compiler::{ElementShape, LoopCompiler};
 use crate::match_compiler::{ArmPosition, MatchCompiler};
 use carbide_ast::{
     Callee, ConstructorKind, FunctionDefinition, MatchPattern, NodeKind, NodeRef, ParameterDefinition, VariableName,
 };
 use carbide_checker::Module;
 use carbide_tree::NodePosition;
-use carbide_types::{Arity, Builtin, FunctionName, PartIndex, PrimitiveType, VariantIndex};
+use carbide_types::CollectionFunction;
+use carbide_types::{Arity, Builtin, FunctionName, PartIndex, PrimitiveType, TypeId, TypeKind, VariantIndex};
 use carbide_vm::{
     BuiltinOperation, EndedFunction, FrameLayout, FunctionIndex, JumpKind, LocalSlot, OpenFunction, OpenJump,
     ProgramBuilder, Value,
@@ -22,11 +25,12 @@ enum Task<'module> {
     /// Apply a built-in function to the arguments on the stack.
     CallBuiltin(BuiltinOperation, NodePosition),
     /// Make a struct of the fields on the stack.
-    MakeStruct(Arity),
+    MakeStruct(Arity, NodePosition),
     /// Make a variant of an enum from the payload on the stack.
     MakeEnum {
         variant_index: VariantIndex,
         payload_count: Arity,
+        position: NodePosition,
     },
     /// Replace the value on the stack by one of its parts.
     GetField(PartIndex),
@@ -50,6 +54,14 @@ enum Task<'module> {
     ArmEnd(ArmPosition),
     /// End a `match`.
     MatchEnd,
+    /// Make a list of the elements on the stack.
+    MakeList(Arity, NodePosition),
+    /// Apply a built-in function on collections to the arguments on the stack.
+    CallCollection(CollectionFunction, NodePosition),
+    /// Map the list on the stack. The node is the `map`.
+    Map(NodeRef<'module>, &'module Callee),
+    /// Fold the collection on the stack into the value below it. The node is the `fold`.
+    Fold(NodeRef<'module>, &'module Callee),
 }
 
 /// Compiles the body of one function.
@@ -111,11 +123,12 @@ impl<'module, 'program, 'function> FunctionCompiler<'module, 'program, 'function
                 Task::Node(node) => self.enter(node, &mut pending),
                 Task::Bool(value) => self.emitter.push_constant(Value::Bool(value)),
                 Task::CallBuiltin(operation, position) => self.emitter.call_builtin(operation, position),
-                Task::MakeStruct(field_count) => self.emitter.make_struct(field_count),
+                Task::MakeStruct(field_count, position) => self.emitter.make_struct(field_count, position),
                 Task::MakeEnum {
                     variant_index,
                     payload_count,
-                } => self.emitter.make_enum(variant_index, payload_count),
+                    position,
+                } => self.emitter.make_enum(variant_index, payload_count, position),
                 Task::GetField(part_index) => self.emitter.get_field(part_index),
                 Task::Call(callee) => self.emitter.call(callee),
                 Task::Bind(name) => {
@@ -150,6 +163,10 @@ impl<'module, 'program, 'function> FunctionCompiler<'module, 'program, 'function
                         self.matches.last_mut().expect("an arm is in a `match`");
                     matcher.end_arm(&mut self.emitter, &mut self.scope, position);
                 }
+                Task::MakeList(element_count, position) => self.emitter.make_list(element_count, position),
+                Task::CallCollection(function, position) => self.emitter.call_collection(function, position),
+                Task::Map(node, callee) => self.compile_map(node, callee),
+                Task::Fold(node, callee) => self.compile_fold(node, callee),
                 Task::MatchEnd => {
                     let matcher: MatchCompiler<'module, 'function> = self.matches.pop().expect("a `match` is open");
                     matcher.finish(&mut self.emitter, &mut self.scope);
@@ -182,12 +199,21 @@ impl<'module, 'program, 'function> FunctionCompiler<'module, 'program, 'function
                 return Self::branch(pending, children[0], Task::Bool(true), Task::Node(children[1]));
             }
             NodeKind::Call(Callee::Builtin(builtin)) => {
-                Task::CallBuiltin(self.builtin_operation(*builtin, children[0]), node.position())
+                Task::CallBuiltin(self.builtin_operation(*builtin, children[0].type_id()), node.position())
             }
-            NodeKind::Construct(ConstructorKind::Struct) => Task::MakeStruct(part_count),
+            NodeKind::Call(Callee::Collection(function)) => Task::CallCollection(*function, node.position()),
+            NodeKind::List => Task::MakeList(part_count, node.position()),
+            NodeKind::Empty => {
+                let empty: Value = CollectionType::empty(&self.module.type_kind(node.type_id()));
+                return self.emitter.push_constant(empty);
+            }
+            NodeKind::Map(callee) => Task::Map(node, callee),
+            NodeKind::Fold(callee) => Task::Fold(node, callee),
+            NodeKind::Construct(ConstructorKind::Struct) => Task::MakeStruct(part_count, node.position()),
             NodeKind::Construct(ConstructorKind::Variant(variant_index)) => Task::MakeEnum {
                 variant_index: *variant_index,
                 payload_count: part_count,
+                position: node.position(),
             },
             // A value of a new-type is the value that it wraps, so there is nothing to do with it.
             NodeKind::Construct(ConstructorKind::NewType) => return pending.push(Task::Node(children[0])),
@@ -209,6 +235,56 @@ impl<'module, 'program, 'function> FunctionCompiler<'module, 'program, 'function
         };
         pending.push(after_children);
         pending.extend(children.into_iter().rev().map(Task::Node));
+    }
+
+    /// Appends the loop that turns the list on the stack into the list of what `callee` makes of each element.
+    fn compile_map(&mut self, node: NodeRef<'module>, callee: &'module Callee) {
+        let list: NodeRef<'module> = node.children().next().expect("`map` has a list");
+        let element_type_id: TypeId = CollectionType::list_element(&self.module.type_kind(list.type_id()));
+        let empty: Value = CollectionType::empty(&self.module.type_kind(node.type_id()));
+        // The results are built up below each element while the function is applied to it.
+        let elements: LoopCompiler<'function> = LoopCompiler::start(
+            &mut self.emitter,
+            &mut self.scope,
+            ElementShape::Element,
+            |emitter: &mut Emitter<'_, 'function>| emitter.push_constant(empty),
+        );
+        self.apply(callee, element_type_id, node.position());
+        self.emitter
+            .call_collection(CollectionFunction::ListAppend, node.position());
+        elements.finish(&mut self.emitter, &mut self.scope);
+    }
+
+    /// Appends the loop that folds the collection on the stack into the accumulated value below it.
+    fn compile_fold(&mut self, node: NodeRef<'module>, callee: &'module Callee) {
+        let collection: NodeRef<'module> = node.children().nth(1).expect("`fold` has a collection");
+        let element_shape: ElementShape = match *self.module.type_kind(collection.type_id()) {
+            TypeKind::Map(..) => ElementShape::Entry,
+            _ => ElementShape::Element,
+        };
+        let elements: LoopCompiler<'function> = LoopCompiler::start(
+            &mut self.emitter,
+            &mut self.scope,
+            element_shape,
+            |_: &mut Emitter<'_, 'function>| {},
+        );
+        self.apply(callee, node.type_id(), node.position());
+        elements.finish(&mut self.emitter, &mut self.scope);
+    }
+
+    /// Appends the application by a `map` or `fold`, the node at `position`, of `callee` to its arguments on top of
+    /// the stack, the first of which is of the type `first_type_id`.
+    fn apply(&mut self, callee: &'module Callee, first_type_id: TypeId, position: NodePosition) {
+        match callee {
+            Callee::Function(name) => self.emitter.call(self.callees[name]),
+            Callee::Builtin(builtin) => {
+                let operation: BuiltinOperation = self.builtin_operation(*builtin, first_type_id);
+                self.emitter.call_builtin(operation, position);
+            }
+            Callee::Collection(function) => {
+                self.emitter.call_collection(*function, position);
+            }
+        }
     }
 
     /// Leaves on `pending` the evaluation of a `match`, whose `children` are the scrutinee and then one body for each
@@ -248,12 +324,11 @@ impl<'module, 'program, 'function> FunctionCompiler<'module, 'program, 'function
         ]);
     }
 
-    /// The operation for a call of `builtin`, which depends on the type of its first argument. `and` and `or` are
-    /// branches, so they have none.
-    fn builtin_operation(&self, builtin: Builtin, first_argument: NodeRef<'module>) -> BuiltinOperation {
+    /// The operation that applies `builtin`, which depends on the type of its first argument.
+    fn builtin_operation(&self, builtin: Builtin, first_type_id: TypeId) -> BuiltinOperation {
         let operand_type: PrimitiveType = self
             .module
-            .type_kind(first_argument.type_id())
+            .type_kind(first_type_id)
             .primitive_type()
             .expect("the checker only accepts primitive arguments for built-in functions");
         BuiltinOperation::of(builtin, operand_type)

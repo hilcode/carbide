@@ -93,11 +93,18 @@ impl PrimitiveType {
 pub struct FieldIndex(u32);
 
 /// Which variant of its enum a variant is. Only the enum's definition hands them out. It is 16 bits wide so that
-/// an instruction of the VM can name a variant and still have room for another operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// an instruction of the VM can name a variant and still have room for another operand. Variants are ordered as their
+/// enum declares them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VariantIndex(u16);
 
 impl VariantIndex {
+    /// The variant of the built-in `Option` that holds no value.
+    pub(crate) const NONE: Self = Self(0);
+
+    /// The variant of the built-in `Option` that holds a value.
+    pub(crate) const SOME: Self = Self(1);
+
     /// The most variants that an enum can have: one for each index.
     pub const COUNT: usize = 1 << u16::BITS;
 
@@ -405,6 +412,11 @@ pub enum TypeKind {
     NewType(NewTypeDef),
     Struct(StructDef),
     Enum(EnumDef),
+    List(TypeId),
+    /// The types of the keys and of the values.
+    Map(TypeId, TypeId),
+    Set(TypeId),
+    Option(TypeId),
 }
 
 impl TypeKind {
@@ -413,20 +425,28 @@ impl TypeKind {
     pub const fn primitive_type(&self) -> Option<PrimitiveType> {
         match self {
             Self::Primitive(primitive_type) => Some(*primitive_type),
-            Self::NewType(_) | Self::Struct(_) | Self::Enum(_) => None,
+            Self::NewType(_)
+            | Self::Struct(_)
+            | Self::Enum(_)
+            | Self::List(_)
+            | Self::Map(..)
+            | Self::Set(_)
+            | Self::Option(_) => None,
         }
     }
 
-    /// How source text writes the type.
+    /// The name of the type, if it has one. A type that a built-in type constructor makes does not: a `TypeSpelling`
+    /// writes any type.
     #[must_use]
-    pub fn name(&self) -> TypeName {
+    pub fn name(&self) -> Option<TypeName> {
         match self {
             Self::Primitive(primitive_type) => {
-                TypeName::new(primitive_type.name()).expect("primitive type names are valid")
+                Some(TypeName::new(primitive_type.name()).expect("primitive type names are valid"))
             }
-            Self::NewType(definition) => TypeName::from(definition.name()),
-            Self::Struct(definition) => TypeName::from(definition.name()),
-            Self::Enum(definition) => TypeName::from(definition.name()),
+            Self::NewType(definition) => Some(TypeName::from(definition.name())),
+            Self::Struct(definition) => Some(TypeName::from(definition.name())),
+            Self::Enum(definition) => Some(TypeName::from(definition.name())),
+            Self::List(_) | Self::Map(..) | Self::Set(_) | Self::Option(_) => None,
         }
     }
 }
@@ -581,7 +601,7 @@ mod tests {
             ),
         ];
         for (kind, name) in kinds {
-            assert_eq!(kind.name(), TypeName::new(name).unwrap());
+            assert_eq!(kind.name(), Some(TypeName::new(name).unwrap()));
             assert_eq!(kind.primitive_type(), (name == "Int32").then_some(PrimitiveType::I32));
         }
     }
@@ -648,5 +668,17 @@ mod tests {
         let variant: fn(&str) -> VariantDef = |name: &str| VariantDef::new(VariantName::new(name).unwrap(), Vec::new());
         let variants: Vec<VariantDef> = vec![variant("Red"), variant("Green"), variant("Red")];
         assert_eq!(EnumDef::new(EnumName::new("Color").unwrap(), variants), None);
+    }
+
+    #[test]
+    fn test_types_made_by_a_type_constructor_have_no_name() {
+        for kind in [
+            TypeKind::List(TypeId::I32),
+            TypeKind::Map(TypeId::I32, TypeId::I32),
+            TypeKind::Set(TypeId::I32),
+            TypeKind::Option(TypeId::I32),
+        ] {
+            assert_eq!(kind.name(), None);
+        }
     }
 }

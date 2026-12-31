@@ -12,6 +12,8 @@ test-support = ["carbide_types/test-support"]
 [dependencies]
 carbide_tree.workspace = true
 carbide_types.workspace = true
+imbl.workspace = true
+smallvec.workspace = true
 smol_str.workspace = true
 thiserror.workspace = true
 

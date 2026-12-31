@@ -2,7 +2,7 @@ use crate::error::{CheckError, CheckErrorKind};
 use crate::lookup::TypeLookup;
 use carbide_ast::{FunctionSignature, FunctionSignatureBuilder, VacantParameter};
 use carbide_parser::{FunctionDeclaration, Parameter, Spanned};
-use carbide_types::{Builtin, FunctionName};
+use carbide_types::{Builtin, FunctionName, SpecialForm};
 use std::collections::HashMap;
 
 /// The signatures of the functions that have been checked, which are the ones that can be called.
@@ -20,6 +20,11 @@ impl SignatureTable {
         self.by_name.get(name)
     }
 
+    /// Whether the language itself defines `name`.
+    fn is_builtin(name: &FunctionName) -> bool {
+        Builtin::from_name(name).is_some() || SpecialForm::from_name(name).is_some()
+    }
+
     /// The signature of a function that is about to be checked. Its name must be free, and its types registered.
     pub(crate) fn signature_of(
         &self,
@@ -27,8 +32,8 @@ impl SignatureTable {
         lookup: TypeLookup<'_>,
     ) -> Result<FunctionSignature, CheckError> {
         let name: &Spanned<FunctionName> = declaration.name();
-        if let Some(builtin) = Builtin::from_name(name.item()) {
-            return Err(CheckErrorKind::BuiltinRedefinition(builtin).at(name.span()));
+        if Self::is_builtin(name.item()) {
+            return Err(CheckErrorKind::BuiltinRedefinition(name.item().clone()).at(name.span()));
         }
         if self.by_name.contains_key(name.item()) {
             return Err(CheckErrorKind::DuplicateFunction(name.item().clone()).at(name.span()));

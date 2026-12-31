@@ -31,7 +31,7 @@ flowchart LR
 1. **VM Runtime Speed Priority**: Compile-time work is paid once; VM execution is paid on every loop iteration. All dynamic type-checking, string lookups, and environment resolution are 100% eliminated before execution starts.
 2. **Type-Safe Genetic Operations**: Every AST node carries a 32-bit `TypeId` tag. Subtree crossover and mutation operate on $O(1)$ type matching, ensuring 100% of generated offspring are syntactically and semantically valid.
 3. **In-Memory Programmatic ASTs**: Genetic operations operate directly on flat array-indexed AST nodes (`Vec<AstNode>`). Text parsing (`Text -> AST`) occurs only when loading or exporting `.cb` source files.
-4. **Bounded & Safe Execution**: Programs cannot recurse (for now), so every program terminates. The only runtime failures in the core language are arithmetic errors (§6.2). Genetic programming adds a Gas / Step Limit, so excessively expensive candidate S-expressions abort safely without stalling the GP run or game host.
+4. **Bounded & Safe Execution**: Programs cannot recurse (for now), so every program terminates. The only runtime failures in the core language are arithmetic errors and a value that grows too large (§6.2). Genetic programming adds a Gas / Step Limit, so excessively expensive candidate S-expressions abort safely without stalling the GP run or game host.
 5. **Zero GC Pauses**: All values and containers are strictly immutable, forming a Directed Acyclic Graph (DAG). Persistent containers (`imbl` crate) and stack-allocated `SmolStr` operate via reference counting (`Arc`), eliminating traced garbage collection pauses entirely.
 6. **Thread-Safe Embarrassingly Parallel Evaluation**: VM execution environments are `Send + Sync` and lock-free, allowing Rayon to evaluate candidate populations across 8, 16, or 64 CPU cores with linear speedup.
 
@@ -69,7 +69,7 @@ Carbide primitives mirror Rust's core bit-width types. Literals carry explicit o
 #### Lexical Rules
 * Words are separated only by whitespace and parentheses. Quotes and `#` do not end a word, so `don't` and `a"b"` are single, invalid names; write `a "b"`.
 * A word starting with an ASCII digit (`0` to `9`), optionally after `+` or `-`, is a number. `true`, `false`, and the named floats below are literals, so, like a number, none of them is a name. Any other word is a name.
-* Every number carries a type suffix; an unsuffixed number is an error. Integer literals must fit their type. A float literal with digits must be finite, and one that is not written as zero must not round to zero (`1e-999f64` is out of range). A leading sign is part of the literal. A `-` on an unsigned literal is always an error, even on zero (`-0u8`).
+* Every number carries a type suffix; an unsuffixed number is an error. Integer literals must fit their type. A float literal with digits must be finite, and one that is not written as zero must not round to zero (`1e-999f64` is out of range). A leading sign is part of the literal. There is only one float zero (§3.7), so `-0.0f64`, `+0.0f64`, and `0.0f64` are the same value. A `-` on an unsigned literal is always an error, even on zero (`-0u8`).
 * Integers may be written in binary (`0b1010u8`), octal (`0o17i32`), or hexadecimal (`0xFFu8`). The value must fit the type, so `0xFFi8` is out of range and `-0x80i8` is not.
 * The floats that have no digits are written by name: `Float32_INFINITY`, `Float64_INFINITY`, `Float32_NAN`, and `Float64_NAN`, each with an optional leading sign, which has no effect on a `NaN`.
 * Digits may be separated by `_` after the first (`1_000_000i64`, `0b1111_0000u8`).
@@ -80,7 +80,8 @@ Carbide primitives mirror Rust's core bit-width types. Literals carry explicit o
 * Source text is UTF-8 without a byte order mark; a leading one is an error. Whitespace is any Unicode whitespace. The only line ending is a line feed (`\n`), so CRLF works too. A carriage return on its own is whitespace that does not end a line, or a comment.
 * Names consist of the characters that may continue a Unicode identifier (`XID_Continue`: letters, digits, combining marks, and `_`, among others) and `- + * / % < > = ! ?`. They cannot start with a combining mark, and they cannot hold an unprintable character (§7), such as a Hangul filler, even where Unicode allows it in an identifier. The zero-width non-joiner and joiner (U+200C, U+200D) are allowed, because some scripts need them to spell words correctly, so two names can look alike and still differ. Names are compared in normalization form C, so a precomposed `é` and an `e` followed by a combining accent are the same name.
 * Types and constructors start with an uppercase or titlecase letter, including the primitive types; nothing else does. Many scripts, such as Chinese, Arabic, Hebrew, and Devanagari, have no case, so their letters can start other names but not the name of a type or constructor. Struct, enum, and variant names are therefore capitalized, while function, field, parameter, and variable names are not. Literal suffixes are part of the literal and stay short: `i32` marks an `Int32`, `u8` a `Word8`, and `f64` a `Float64`.
-* The only qualified name is an enum constructor, such as `Shape::Circle`.
+* A qualified name is `Type::name`: an enum constructor, such as `Shape::Circle`, or a built-in function on a collection, such as `List::size`. The case of `name` tells them apart. Programs cannot define qualified functions of their own.
+* There is no overloading of function names: a built-in function on collections works on one kind of collection. The operators are the exception (§3.7).
 * `.` is never part of a name. It is reserved for field access (§3.3).
 * `#` at the start of a token starts a comment that runs to the end of the line.
 * `Void` has exactly one value, written `()`; `()` is not a type name.
@@ -264,7 +265,7 @@ Source text reaches the VM in stages:
 * **The typed tree**: A `let` with several bindings becomes one `Let` node for each, with the value and the rest as its children. Struct, new-type, and enum values are `Construct` nodes, and a field access holds the index of its field. A `Match` node holds one `MatchPattern` for each arm, a typed tree stored flat like an `AstBuffer`, and its children are the scrutinee and the bodies of the arms. A `match` must be exhaustive, and every arm must match some value that the arms before it do not. Both are checked without recursion too, and the error for a missing case shows an example of a value that no arm matches.
 * **Annotations**: Function parameter and return types are written explicitly. Types inside function bodies are inferred locally.
 * **Scoping**: The bindings of one `let` do not see each other. A name cannot be defined while it is already in scope, so there is no shadowing: not by `let`, not by pattern variables, and not of parameters.
-* **Built-in functions**: Operators such as `+` are ordinary calls, not a separate form. The functions that the VM implements directly form a closed set, the `Builtin` enum, and a `Call` node names either a function of the module or a `Builtin` (its `Callee`). The checker knows `+ - * / %` (two numbers of one type), `sqrt` (one float), `< <= > >=` (two numbers or characters of one type), `== !=` (two values of one primitive type; floats follow IEEE 754, so `NaN` is not equal to itself), `and or xor` (two `Bool`s), and `not` (one `Bool`). `and` and `or` short-circuit: the second operand is only evaluated if the first does not decide the result. Every other call evaluates all of its arguments first. There are no implicit conversions, and a function cannot be given the name of a built-in function.
+* **Built-in functions**: Operators such as `+` are ordinary calls, not a separate form. The functions that the VM implements directly form a closed set, the `Builtin` enum, and a `Call` node names a function of the module, a `Builtin`, or a `CollectionFunction`, one of the built-in functions on collections below (its `Callee`). The checker knows `+ - * / %` (two numbers of one type), `sqrt` (one float), `< <= > >=` (two numbers or characters of one type), `== !=` (two values of one primitive type; floats follow IEEE 754, so `NaN` is not equal to itself), `and or xor` (two `Bool`s), and `not` (one `Bool`). `and` and `or` short-circuit: the second operand is only evaluated if the first does not decide the result. Every other call evaluates all of its arguments first. Floats have one zero, without a sign: a `-0.0`, whether written or computed (also by a result too small to be told apart from zero), is `0.0`. So `(/ 1.0f64 -0.0f64)` is `Float64_INFINITY`, where IEEE 754 gives the negative infinity. There are no implicit conversions, and a function cannot be given the name of a built-in function. The operators are the only overloaded names: each works on several primitive types, but both of its operands must be of the same one.
 * **Errors**: Checking stops at the first error, as parsing does, and every error carries a source span.
 * **Source map**: The typed tree holds no source positions, so trees compare by what they do. Instead the `Module` keeps a `SourceMap` beside its trees: for each function, the span of every node of its body, in the order of their positions (`NodePosition`). Every node of a `let` with several bindings has the span of the whole `let`, and patterns are not in the map. A tree that was not parsed, such as one built by genetic programming, has a map once it has been formatted (§5.7) and parsed again, so no node ever has to say that it has no position.
 * **No recursion (for now)**: Because a function can call only the functions before it, the call graph has no cycles, and the checker has no search for them to do. A function that calls itself is reported as unsupported recursion. This guarantees termination and makes maximum stack depths computable before execution (§6.2). Support for recursion will be added later.
@@ -274,24 +275,25 @@ Source text reaches the VM in stages:
   | Function | Applies to | Result |
   | :--- | :--- | :--- |
   | `(list element...)` | one or more elements of one type | `(List T)` |
-  | `(size collection)` | `List`, `Map`, `Set` | `Word64` |
-  | `(get list index)` | `(List T)` and a `Word64` | `(Option T)` |
-  | `(get map key)` | `(Map K V)` and a `K` | `(Option V)` |
-  | `(first list)`, `(last list)` | `(List T)` | `(Option T)` |
-  | `(append list element)`, `(prepend list element)` | `(List T)` and a `T` | `(List T)` |
-  | `(concat list list)` | two `(List T)` | `(List T)` |
-  | `(insert map key value)` | `(Map K V)`, a `K`, and a `V` | `(Map K V)` |
-  | `(insert set element)` | `(Set T)` and a `T` | `(Set T)` |
-  | `(remove map key)`, `(remove set element)` | `Map`, `Set` | the same type |
-  | `(contains map key)`, `(contains set element)` | `Map`, `Set` | `Bool` |
+  | `(List::size list)`, `(Map::size map)`, `(Set::size set)` | the named kind of collection | `Word64` |
+  | `(List::get list index)` | `(List T)` and a `Word64` | `(Option T)` |
+  | `(List::first list)`, `(List::last list)` | `(List T)` | `(Option T)` |
+  | `(List::append list element)`, `(List::prepend list element)` | `(List T)` and a `T` | `(List T)` |
+  | `(List::concat list list)` | two `(List T)` | `(List T)` |
+  | `(Map::get map key)` | `(Map K V)` and a `K` | `(Option V)` |
+  | `(Map::insert map key value)` | `(Map K V)`, a `K`, and a `V` | `(Map K V)` |
+  | `(Map::remove map key)` | `(Map K V)` and a `K` | `(Map K V)` |
+  | `(Map::contains map key)` | `(Map K V)` and a `K` | `Bool` |
+  | `(Set::insert set element)`, `(Set::remove set element)` | `(Set T)` and a `T` | `(Set T)` |
+  | `(Set::contains set element)` | `(Set T)` and a `T` | `Bool` |
 
-  Collections are persistent: every operation returns a new collection and leaves its arguments unchanged. Nothing here fails at run time. A lookup that finds nothing returns `Option::None`, `insert` replaces the value of an existing key, and `remove` of a missing key returns the collection unchanged.
-* **Ordering of keys**: A `Map` and a `Set` are ordered trees, so iterating over them is deterministic, which genetic programming needs to reproduce results. Keys may have any type. Values are ordered structurally: numbers by value (floats by IEEE 754 `totalOrder`, so `NaN` after every other float, except that `-0.0` and `0.0` are the same key), characters by code point, strings bytewise, `false` before `true`, structs field by field, enum values by variant and then payload, and collections element by element. This is independent of `==`, which compares only primitives. How comparison of user-defined types should work for user code is to be decided when recursion arrives.
-* **`map` and `fold`**: `(map function list)` calls `function` on each element and gives the `List` of the results. `(fold function initial collection)` calls `function` with the accumulated value and the next element, starting with `initial`, and gives the final accumulated value. It works on a `List`, on a `Set` (in order), and on a `Map` (in key order), whose function takes the accumulated value, the key, and the value. The function argument must be the name of a function (user-defined, a host function, or one of the operators such as `+`), resolved and type-checked statically. It is part of the AST node rather than a subtree, so no function value ever exists at runtime, and the VM runs the loop with direct calls. In GP, whitelists (§3.6) apply to the named function, and mutation may only replace it with one of the same signature.
+  Collections are persistent: every operation returns a new collection and leaves its arguments unchanged. The only run-time failure here is that adding to a collection would make a value too large (§6.2). A lookup that finds nothing returns `Option::None`, `Map::insert` replaces the value of an existing key, and `Map::remove` or `Set::remove` of something missing returns the collection unchanged.
+* **Ordering of keys**: A `Map` and a `Set` are ordered trees, so iterating over them is deterministic, which genetic programming needs to reproduce results. Keys may have any type. Values are ordered structurally: numbers by value (floats by IEEE 754 `totalOrder`, except that every `NaN` is the same key, which comes after every other float), characters by code point, strings bytewise, `false` before `true`, structs field by field, enum values by variant and then payload, and collections element by element. Values may share parts, and comparing two of them looks into each pair of nested parts only once. The size limit of a value (§6.2) bounds the time that a comparison takes. This is independent of `==`, which compares only primitives. How comparison of user-defined types should work for user code is to be decided when recursion arrives.
+* **`map` and `fold`**: `(List::map function list)` calls `function` on each element and gives the `List` of the results. `(List::fold function initial list)` calls `function` with the accumulated value and the next element, starting with `initial`, and gives the final accumulated value. `Set::fold` does the same for a `Set` (in order), and `Map::fold` for a `Map` (in key order), whose function takes the accumulated value, the key, and the value. The function argument must be the name of a function (user-defined, a host function, one of the operators such as `+`, or a built-in function on collections), resolved and type-checked statically. `and` and `or` evaluate both of their arguments when `map` or `fold` call them, because both are already at hand. It is part of the AST node rather than a subtree, so no function value ever exists at runtime, and the VM runs the loop with direct calls. In GP, whitelists (§3.6) apply to the named function, and mutation may only replace it with one of the same signature.
   ```lisp
   (function square ((x Float64)) Float64 (* x x))
   (function sum-of-squares ((values (List Float64))) Float64
-    (fold + 0.0f64 (map square values)))
+    (List::fold + 0.0f64 (List::map square values)))
   ```
 
 The genetic programming engine builds `AstBuffer`s directly and skips both text stages.
@@ -302,11 +304,11 @@ The first usable version of Carbide is deliberately minimal. It can evaluate exp
 
 Collections (below) and host functions (§6.3) are available. Gas and genetic programming come later.
 
-**Collections are built-in types, not user-defined generics.** `List`, `Map`, `Set`, and `Option` are type constructors that the checker knows, and their operations are built-in functions that work across element types (§3.7). Because users cannot declare generic types, no type parameter ever appears in a program: every instantiation is a ground type. There is one sequence type, `List`, a persistent balanced tree. A linked list that supports taking apart a list by pattern is only useful with recursion and can be reconsidered then. Until then a type cannot contain itself even through a collection, so `(struct Node (children (List Node)))` is an error and trees cannot be defined. Anonymous tuples are not part of the language yet: structs cover returning several values, and the functions given to `fold` over a `Map` receive the key and the value as two arguments.
+**Collections are built-in types, not user-defined generics.** `List`, `Map`, `Set`, and `Option` are type constructors that the checker knows, and their operations are built-in functions that work across element types, each on one kind of collection (§3.7). Because users cannot declare generic types, no type parameter ever appears in a program: every instantiation is a ground type. There is one sequence type, `List`, a persistent balanced tree. A linked list that supports taking apart a list by pattern is only useful with recursion and can be reconsidered then. Until then a type cannot contain itself even through a collection, so `(struct Node (children (List Node)))` is an error and trees cannot be defined. Anonymous tuples are not part of the language yet: structs cover returning several values, and the functions given to `Map::fold` receive the key and the value as two arguments.
 
-**Built-in names.** The built-in functions (`+`, `sqrt`, `list`, `size`, `get`, `first`, `last`, `append`, `prepend`, `concat`, `insert`, `remove`, `contains`, `map`, `fold`, `empty`, and so on) and the types `List`, `Map`, `Set`, and `Option` are already defined, so a program that defines one of them again is rejected, like any other name that is defined twice. Generated programs, such as those of genetic programming, must avoid all of these when they name functions.
+**Built-in names.** The operators, `sqrt`, `not`, `list`, and `empty`, and the types `List`, `Map`, `Set`, and `Option`, are already defined, so a program that defines one of them again is rejected, like any other name that is defined twice. Generated programs, such as those of genetic programming, must avoid all of these when they name functions. The functions on collections are qualified, so names such as `size`, `insert`, and `map` are free.
 
-**Floats as keys.** Map keys and set elements order floats by IEEE 754 `totalOrder`, except that `-0.0` and `0.0` are the same key, as they are to `==`. A `NaN` is equal to itself as a key, although `(== nan nan)` is false.
+**Floats as keys.** Map keys and set elements order floats by IEEE 754 `totalOrder`, except that all `NaN`s are one key, after every other float, because a program cannot tell them apart. There is only one zero (§3.7). A `NaN` is therefore equal to itself as a key, although `(== Float64_NAN Float64_NAN)` is false.
 
 ### 3.9 Deliberately Excluded (For Now)
 
@@ -456,7 +458,7 @@ When GP completes, any evolved AST can be converted to human-readable `.cb` sour
 ## 6. Execution Engine & VM Architecture
 
 ### 6.1 Linear AST $\rightarrow$ Bytecode Emission
-Compiling an AST to bytecode is linear in its size: a function compiles to at most **4 instructions per AST node and per pattern node, plus its `Return`**. The compiler performs a single $O(N)$ tree walk emitting fixed 64-bit aligned VM instructions:
+Compiling an AST to bytecode is linear in its size: a function compiles to at most **4 instructions per AST node and per pattern node, plus its `Return`**, except that a `map` or `fold` node takes up to 8. The compiler performs a single $O(N)$ tree walk emitting fixed 64-bit aligned VM instructions:
 
 ```rust
 pub enum OpCode {
@@ -466,20 +468,27 @@ pub enum OpCode {
     TeeLocal(LocalSlot),                     // Like `SetLocal`, but leaves the value on the stack
     CallFunction(EmittedCall),               // A `FunctionIndex`: a direct O(1) index into the function table
     CallBuiltin(EmittedBuiltin),             // A `BuiltinOperation`: a built-in function and what it has to know about its operands
-    BranchIfFalse(JumpOffset),               // Forward offsets only: there are no loops yet
+    BranchIfFalse(JumpOffset),               // Forward, like every jump but `JumpBack`
     Jump(JumpOffset),
     JumpUnlessVariant { variant_index: VariantIndex, offset: JumpOffset },
-    MakeStruct(Arity),                       // Field count
-    MakeEnum { variant_index: VariantIndex, payload_count: Arity },
+    MakeStruct(EmittedConstruction),         // Field count
+    MakeEnum { variant_index: VariantIndex, payload_count: EmittedConstruction },
     GetField(PartIndex),                     // Field of a struct or payload value of an enum
+    MakeList(EmittedConstruction),           // Element count
+    CallCollection(EmittedCollection),       // A `CollectionFunction`: a built-in function on collections
+    JumpIfEmpty(JumpOffset),                 // Pops a collection
+    TakeFirst(LocalSlot),                    // Removes the first element of a collection in a local, and pushes it
+    JumpBack(JumpOffset),                    // Repeats a loop
     Return,
     Unreachable,                             // Failure of the last arm of an exhaustive `match`
 }
 ```
 
-Every instruction is 64 bits, aligned to 64 bits. The operands that refer to something are types of their own, which do not hand out their numbers, so one cannot be used for another. A `VariantIndex` is 16 bits wide, so that it fits next to a jump offset. Jump offsets are relative and function indexes are program-wide, so functions are simply laid out one after the other. Local variables, pattern variables, and parameters live in numbered slots of the function's frame, which sits on the operand stack; slots are reused by scopes that do not overlap. The compiler (`Compiler::compile(module, &entry_name)`) also computes the static stack limits (§6.2) while it emits code. Like the front end, it never recurses once per level of nesting. For every instruction that can fail (integer arithmetic and `sqrt`), the `Program` records the node that it evaluates (§6.2).
+Every instruction is 64 bits, aligned to 64 bits. The operands that refer to something are types of their own, which do not hand out their numbers, so one cannot be used for another. A `VariantIndex` is 16 bits wide, so that it fits next to a jump offset. Jump offsets are relative and function indexes are program-wide, so functions are simply laid out one after the other. Local variables, pattern variables, and parameters live in numbered slots of the function's frame, which sits on the operand stack; slots are reused by scopes that do not overlap. The compiler (`Compiler::compile(module, &entry_name)`) also computes the static stack limits (§6.2) while it emits code. Like the front end, it never recurses once per level of nesting. For every instruction that can fail (integer arithmetic, `sqrt`, building a struct, enum value, or list, and adding to a collection), the `Program` records the node that it evaluates (§6.2).
 
-A `match` compiles to a chain of tests that jump to the next arm on failure. A pattern variable names the slot that holds the part it matches, and a part is only copied to a slot if it is bound to a variable or has parts of its own to test, so a pattern node costs at most four instructions. `and` and `or` compile to branches, like an `if`, so no `BuiltinOperation` stands for them, and none exists for an operand type that its function does not take. Code for `map`, `fold`, and collections is added with Milestone 6.
+A `match` compiles to a chain of tests that jump to the next arm on failure. A pattern variable names the slot that holds the part it matches, and a part is only copied to a slot if it is bound to a variable or has parts of its own to test, so a pattern node costs at most four instructions. A call of `and` or `or` compiles to branches, like an `if`; only `map` and `fold` apply them as `BuiltinOperation`s. No operation exists for an operand type that its function does not take.
+
+`map` and `fold` compile to loops. The elements that are still to be walked are kept in a local slot, `TakeFirst` takes them from it one at a time (the key and the value of a map entry), and the function is applied with an ordinary direct call, so a loop never re-enters the interpreter. `map` builds its list on the operand stack, below the element that the function is applied to. An empty collection is a constant, an `Option` is made with `MakeEnum`, and `list` is `MakeList`.
 
 #### Runtime Stack `Value` Representation
 At the VM execution layer, data values on the operand stack are represented by `enum Value`:
@@ -493,29 +502,33 @@ pub enum Value {
     UInt(u64),
     Int128(i128),
     UInt128(u128),
-    Float(f64),
+    Float(FloatValue),                    // An `f64` that is never `-0.0`
     Char(char),
     String(SmolStr),
     Struct(SharedValueList),
     Enum { variant_index: VariantIndex, payload: SharedValueList },
+    List(SharedList),                     // A shared `imbl::Vector<Value>`
+    Map(SharedMap),                       // A shared `imbl::OrdMap<OrderedValue, Value>`
+    Set(SharedSet),                       // A shared `imbl::OrdSet<OrderedValue>`
 }
 ```
-*(`SharedValueList` is a shared `Arc<[Value]>`, and an empty one needs no allocation. Values can nest as deeply as there are types, so dropping one recurses only up to a fixed depth and continues with a loop below that.)*
+*(`SharedValueList` is a shared `Arc<[Value]>`, and an empty one needs no allocation. Values can nest as deeply as there are types, so each of these records how deeply it nests, and dropping one recurses only up to a fixed depth and continues with a loop below that. Comparing keys and printing do not recurse either.)*
 *(Integers of up to 64 bits share `Int` or `UInt`, and a `Float32` is stored widened to `f64`; the instruction that operates on a value knows its width.)*
 *(New-types like `Uuid`, which wraps a `String`, are stored unboxed at runtime as `Value::String`, achieving zero allocation indirection while compile-time AST checking enforces distinct `TypeId`s).*
-*(Milestone 6 adds `List(imbl::Vector<Value>)`, `Map(imbl::OrdMap<OrderedValue, Value>)`, and `Set(imbl::OrdSet<OrderedValue>)`, where `OrderedValue` wraps a `Value` and orders it as described in §3.7. An `Option` is an `Enum` whose variant 0 is `Option::None` and variant 1 is `Option::Some`.)*
+*(`OrderedValue` wraps a `Value` and orders it as described in §3.7. An `Option` is an `Enum` whose variant 0 is `Option::None` and variant 1 is `Option::Some`.)*
 
 ### 6.2 Error Handling & Gas Step Limit
 
-Functions always terminate (§3.7), but some arithmetic operations can fail. Execution then stops with a `VmError`, which `execute` returns in an `ExecutionError` together with the `NodeLocation` of the failure: the name of the function and the position of the node in its body. A `SourceMap` (§3.7) turns that into a line and column. Looking it up costs nothing while a program runs without failing, and needs no source text to compile. A VM that returns an error has emptied its stacks, so it holds no values of the failed run.
+Functions always terminate (§3.7), but some operations can fail. Execution then stops with a `VmError`, which `execute` returns in an `ExecutionError` together with the `NodeLocation` of the failure: the name of the function and the position of the node in its body. A `SourceMap` (§3.7) turns that into a line and column. Looking it up costs nothing while a program runs without failing, and needs no source text to compile. A VM that returns an error has emptied its stacks, so it holds no values of the failed run.
 
 The errors are:
 
 * Division or modulo by zero.
 * `sqrt` of a negative number.
 * Integer overflow.
+* A value that would hold more than the VM's `ValueLimit`, which is 2²⁴ (16,777,216) values unless `CarbideVm::with_value_limit` gives another (at most 2³² - 2), counting those nested in it: elements, fields, payload values, and the keys and values of maps. One that is held twice counts twice. Values share their parts, so joining a list to itself again and again gets there with little memory, and without a limit, comparing or printing such a value would take practically forever. At the default limit, each takes under a second.
 
-Floats follow IEEE 754 instead: dividing a float by zero or overflowing gives an infinity or `NaN`, not a `VmError`. Integers of every width are checked against their own width, so `127i8 + 1i8` overflows. The remainder of the minimum value by `-1` is `0` for every width, not an overflow.
+Floats follow IEEE 754 instead, except that they have one zero (§3.7): dividing a float by zero or overflowing gives an infinity or `NaN`, not a `VmError`. Integers of every width are checked against their own width, so `127i8 + 1i8` overflows. The remainder of the minimum value by `-1` is `0` for every width, not an overflow.
 
 ```rust
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -526,6 +539,8 @@ pub enum VmError {
     NegativeSquareRoot,
     #[error("Integer overflow")]
     IntegerOverflow,
+    #[error("A value would hold more than {0} values")]
+    ValueTooLarge(ValueLimit),
     #[error("The gas limit was reached")]
     GasExhausted,
 }
@@ -561,7 +576,7 @@ Without recursion the call graph is acyclic, so the compiler computes the maximu
 #### Gas Limit (Introduced with Genetic Programming)
 Termination is guaranteed, but running time can still be exponential in program size (e.g. a long chain of functions that each call the next one twice). Genetic programming therefore adds a **Gas Limit**: the VM counts down `gas_remaining` on every instruction and fails with `VmError::GasExhausted` at zero. The standalone environment has no gas limit.
 
-The limit is a `Gas` value given per run (`CarbideVm::execute_with_gas`, or `execute_with_context_and_gas` for programs with host functions); `execute` runs with `Gas::UNLIMITED`. One unit is spent per instruction, and one more for each element that `map` and `fold` go through, so a loop over a long collection cannot hide inside a single instruction. `CarbideVm::gas_used` reports what the last run spent, whether it succeeded or not; the adaptive scaling below reads it.
+The limit is a `Gas` value given per run (`CarbideVm::execute_with_gas`, or `execute_with_context_and_gas` for programs with host functions); `execute` runs with `Gas::UNLIMITED`. One unit is spent per instruction. `map` and `fold` are loops of instructions, so every element that they go through costs gas. `CarbideVm::gas_used` reports what the last run spent, whether it succeeded or not; the adaptive scaling below reads it.
 
 When a candidate fails with any `VmError`, the GP harness assigns a fitness penalty and proceeds to the next candidate without crashing the host.
 

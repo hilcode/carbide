@@ -1,3 +1,4 @@
+use crate::collection::TypeConstructor;
 use crate::name::TypeName;
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -19,10 +20,14 @@ pub enum NameError {
     Capitalized(SmolStr),
     #[error("Name `{0}` is reserved")]
     Reserved(SmolStr),
+    #[error("`{0}` is not a built-in function")]
+    UnknownBuiltin(SmolStr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TypeError {
     #[error("Type name `{0}` is already registered")]
     TypeNameAlreadyRegistered(TypeName),
+    #[error("`{0}` is a built-in type and cannot be defined again")]
+    BuiltinTypeName(TypeConstructor),
 }

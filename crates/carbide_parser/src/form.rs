@@ -8,8 +8,8 @@ use crate::lexer::Lexer;
 use crate::lexer::SpannedToken;
 use crate::lexer::Token;
 use crate::span::Spanned;
-use crate::symbol::NameOrConstructor;
 use crate::symbol::Symbol;
+use crate::syntax::CalleeName;
 use crate::tree::SpannedForest;
 use crate::tree::SpannedForestBuilder;
 use crate::tree::SpannedNode;
@@ -17,7 +17,6 @@ use carbide_tree::NodeLimit;
 use carbide_types::Keyword;
 use carbide_types::NameError;
 use carbide_types::Span;
-use carbide_types::TypeName;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -104,16 +103,9 @@ impl<'forms> Form<'forms> {
         self.symbol(expected)?.unqualified_name()
     }
 
-    pub(crate) fn name_or_constructor<Name: TryFrom<SmolStr, Error = NameError>>(
-        self,
-        expected: ExpectedForm,
-    ) -> Result<NameOrConstructor<Name>, ParseError> {
-        self.symbol(expected)?.name_or_constructor()
-    }
-
-    /// The name of a type, as written where a type is mentioned.
-    pub(crate) fn type_name(self) -> Result<Spanned<TypeName>, ParseError> {
-        self.name(ExpectedForm::TypeName)
+    /// The name of a function, which may be a built-in one that is qualified by its type.
+    pub(crate) fn callee_name(self) -> Result<Spanned<CalleeName>, ParseError> {
+        self.symbol(ExpectedForm::FunctionName)?.callee_name()
     }
 }
 

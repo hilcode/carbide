@@ -34,6 +34,11 @@ impl<Kind> SpannedTree<Kind> {
     pub fn root(&self) -> SpannedNode<'_, Kind> {
         SpannedNode(self.0.root())
     }
+
+    /// Every node, children before their parents.
+    pub fn nodes(&self) -> impl ExactSizeIterator<Item = SpannedNode<'_, Kind>> {
+        self.0.nodes().map(SpannedNode)
+    }
 }
 
 /// A node of a tree, together with the tree it is in.

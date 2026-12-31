@@ -1,11 +1,12 @@
-use crate::address::{FrameBase, InstructionAddress};
+use crate::address::{FrameBase, InstructionAddress, LocalSlot};
 use crate::builtin::BuiltinCall;
 use crate::call_stack::{CallFrame, CallStack};
-use crate::error::ExecutionError;
+use crate::collection::CollectionCall;
+use crate::error::{ExecutionError, VmError};
 use crate::opcode::OpCode;
 use crate::program::{FunctionEntry, Program};
 use crate::stack::OperandStack;
-use crate::value::{SharedValueList, Value};
+use crate::value::{SharedList, SharedValueList, Value, ValueLimit};
 
 /// Runs programs.
 ///
@@ -15,6 +16,7 @@ use crate::value::{SharedValueList, Value};
 pub struct CarbideVm {
     stack: OperandStack,
     frames: CallStack,
+    value_limit: ValueLimit,
 }
 
 impl CarbideVm {
@@ -23,11 +25,20 @@ impl CarbideVm {
         Self::default()
     }
 
+    /// A VM whose runs stop when a value would hold more than `value_limit`.
+    #[must_use]
+    pub fn with_value_limit(value_limit: ValueLimit) -> Self {
+        Self {
+            value_limit,
+            ..Self::default()
+        }
+    }
+
     /// Calls the entry function of `program` and returns its result.
     ///
     /// # Errors
     ///
-    /// If an arithmetic operation fails. The VM then lets go of the values of the run.
+    /// If an arithmetic operation fails, or a value would grow too large. The VM then lets go of the values of the run.
     ///
     /// # Panics
     ///
@@ -76,22 +87,49 @@ impl CarbideVm {
                         instruction_pointer = instruction_pointer.offset_by(offset);
                     }
                 }
-                OpCode::MakeStruct(field_count) => {
-                    let fields: SharedValueList = self.stack.pop_parts(field_count);
-                    self.stack.push(Value::Struct(fields));
+                OpCode::MakeStruct(fields) => {
+                    let fields: SharedValueList = self.stack.pop_parts(fields.part_count());
+                    if let Err(error) = self.push_built(Value::Struct(fields)) {
+                        self.discard();
+                        return Err(program.failure(error, address));
+                    }
                 }
                 OpCode::MakeEnum {
                     variant_index,
                     payload_count,
                 } => {
-                    let payload: SharedValueList = self.stack.pop_parts(payload_count);
-                    self.stack.push(Value::Enum { variant_index, payload });
+                    let payload: SharedValueList = self.stack.pop_parts(payload_count.part_count());
+                    if let Err(error) = self.push_built(Value::Enum { variant_index, payload }) {
+                        self.discard();
+                        return Err(program.failure(error, address));
+                    }
                 }
                 OpCode::GetField(part_index) => {
                     let instance: Value = self.stack.pop();
                     let part: &Value = part_index.select(instance.parts()).expect("the value has this part");
                     self.stack.push(part.clone());
                 }
+                OpCode::MakeList(elements) => {
+                    let elements: SharedList = self.stack.pop_parts(elements.part_count()).iter().cloned().collect();
+                    if let Err(error) = self.push_built(Value::List(elements)) {
+                        self.discard();
+                        return Err(program.failure(error, address));
+                    }
+                }
+                OpCode::CallCollection(collection) => {
+                    if let Err(error) = CollectionCall::apply(collection.function(), &mut self.stack, self.value_limit)
+                    {
+                        self.discard();
+                        return Err(program.failure(error, address));
+                    }
+                }
+                OpCode::JumpIfEmpty(offset) => {
+                    if self.stack.pop().is_empty_collection() {
+                        instruction_pointer = instruction_pointer.offset_by(offset);
+                    }
+                }
+                OpCode::TakeFirst(slot) => self.take_first(locals_base, slot),
+                OpCode::JumpBack(offset) => instruction_pointer = instruction_pointer.offset_back_by(offset),
                 OpCode::Return => {
                     let result: Value = self.stack.pop();
                     let frame: CallFrame = self.frames.pop();
@@ -105,6 +143,33 @@ impl CarbideVm {
                 }
                 OpCode::Unreachable => panic!("reached code that the checker proves unreachable"),
             }
+        }
+    }
+
+    /// Pushes `value`, which an instruction has just built, unless it holds more than the limit.
+    fn push_built(&mut self, value: Value) -> Result<(), VmError> {
+        self.stack.push(value.within(self.value_limit)?);
+        Ok(())
+    }
+
+    /// Removes the first element of the collection in `slot`, and pushes it, or the key and value of a map.
+    fn take_first(&mut self, locals_base: FrameBase, slot: LocalSlot) {
+        const NOT_EMPTY: &str = "an element is only taken from a collection that has one";
+        match self.stack.local_mut(locals_base, slot) {
+            Value::List(list) => {
+                let element: Value = list.pop_front().expect(NOT_EMPTY);
+                self.stack.push(element);
+            }
+            Value::Set(set) => {
+                let element: Value = set.pop_first().expect(NOT_EMPTY);
+                self.stack.push(element);
+            }
+            Value::Map(map) => {
+                let (key, value): (Value, Value) = map.pop_first().expect(NOT_EMPTY);
+                self.stack.push(key);
+                self.stack.push(value);
+            }
+            other => panic!("expected a collection, found {other:?}"),
         }
     }
 
@@ -134,10 +199,10 @@ impl CarbideVm {
 mod tests {
     use super::*;
     use crate::address::{ConstantIndex, FunctionIndex, LocalSlot};
-    use crate::error::VmError;
     use crate::operation::BuiltinOperation;
-    use crate::program::{FrameLayout, JumpKind, OpenFunction, OpenJump, ProgramBuilder, StackLimit};
+    use crate::program::{FrameLayout, JumpKind, LoopStart, OpenFunction, OpenJump, ProgramBuilder, StackLimit};
     use carbide_tree::NodePosition;
+    use carbide_types::CollectionFunction;
     use carbide_types::{Arity, Builtin, FunctionName, NodeLocation, PartIndex, PrimitiveType, VariantIndex};
 
     impl Program {
@@ -182,10 +247,7 @@ mod tests {
                         let constant: ConstantIndex = function.add_constant(value.clone());
                         function.emit(OpCode::PushConstant(constant));
                     }
-                    function.emit(OpCode::MakeEnum {
-                        variant_index,
-                        payload_count: Arity::of(payload.len()),
-                    });
+                    function.emit_enum(variant_index, Arity::of(payload.len()), NodePosition::at(0));
                     function.emit(OpCode::TeeLocal(LocalSlot::FIRST));
                     let failure: OpenJump<'_> = function.emit_jump(JumpKind::UnlessVariant(VariantIndex::at(1)));
                     function.emit(OpCode::GetLocal(LocalSlot::FIRST));
@@ -237,7 +299,7 @@ mod tests {
                         .map(|value: Value| function.add_constant(value));
                     function.emit(OpCode::PushConstant(constants[0]));
                     function.emit(OpCode::PushConstant(constants[1]));
-                    function.emit(OpCode::MakeStruct(Arity::TWO));
+                    function.emit_struct(Arity::TWO, NodePosition::at(0));
                     function.emit(OpCode::SetLocal(LocalSlot::FIRST));
                     function.emit(OpCode::PushConstant(constants[2]));
                     let otherwise: OpenJump<'_> = function.emit_jump(JumpKind::IfFalse);
@@ -280,7 +342,7 @@ mod tests {
             builder.build_function(Program::name("main"), |mut function: OpenFunction<'_, '_>| {
                 // The first value is still on the stack when the square root of the second fails.
                 for number in [1.0, -1.0] {
-                    let constant: ConstantIndex = function.add_constant(Value::Float(number));
+                    let constant: ConstantIndex = function.add_constant(Value::float(number));
                     function.emit(OpCode::PushConstant(constant));
                 }
                 let square_root: BuiltinOperation =
@@ -305,6 +367,72 @@ mod tests {
     }
 
     #[test]
+    fn test_a_value_that_grows_too_large_stops_the_run() {
+        /// Emits the instruction that is to fail, at the node at position 2.
+        type Build = fn(&mut OpenFunction<'_, '_>);
+        let cases: [(&[Value], Build); 4] = [
+            (&[Value::Void], |function: &mut OpenFunction<'_, '_>| {
+                function.emit_collection(CollectionFunction::ListAppend, NodePosition::at(2));
+            }),
+            (&[], |function: &mut OpenFunction<'_, '_>| {
+                function.emit_struct(Arity::ONE, NodePosition::at(2));
+            }),
+            (&[], |function: &mut OpenFunction<'_, '_>| {
+                function.emit_enum(VariantIndex::at(0), Arity::ONE, NodePosition::at(2));
+            }),
+            (&[], |function: &mut OpenFunction<'_, '_>| {
+                function.emit_list(Arity::ONE, NodePosition::at(2));
+            }),
+        ];
+        let mut vm: CarbideVm = CarbideVm::new();
+        for (more_operands, build) in cases {
+            let mut builder: ProgramBuilder = ProgramBuilder::new();
+            let main: FunctionIndex =
+                builder.build_function(Program::name("main"), |mut function: OpenFunction<'_, '_>| {
+                    for value in [Value::largest_list()].iter().chain(more_operands) {
+                        let constant: ConstantIndex = function.add_constant(value.clone());
+                        function.emit(OpCode::PushConstant(constant));
+                    }
+                    build(&mut function);
+                    function.end(FrameLayout::of_parameters(Arity::NONE), StackLimit::new(2, 1))
+                });
+            let failure: ExecutionError = vm.execute(&builder.finish(main)).unwrap_err();
+            assert_eq!(failure.kind(), VmError::ValueTooLarge(ValueLimit::default()));
+            assert_eq!(
+                failure.location(),
+                &NodeLocation::new(Program::name("main"), NodePosition::at(2))
+            );
+            assert!(vm.stack.is_empty() && vm.frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_a_vm_holds_values_to_the_limit_that_it_is_given() {
+        let mut builder: ProgramBuilder = ProgramBuilder::new();
+        let main: FunctionIndex =
+            builder.build_function(Program::name("main"), |mut function: OpenFunction<'_, '_>| {
+                for number in [1, 2] {
+                    let constant: ConstantIndex = function.add_constant(Value::Int(number));
+                    function.emit(OpCode::PushConstant(constant));
+                }
+                function.emit_list(Arity::TWO, NodePosition::at(2));
+                function.emit(OpCode::Return);
+                function.end(FrameLayout::of_parameters(Arity::NONE), StackLimit::new(2, 1))
+            });
+        let program: Program = builder.finish(main);
+        for (value_count, fits) in [(1, false), (2, true), (3, true)] {
+            let value_limit: ValueLimit = ValueLimit::new(value_count).unwrap();
+            let mut vm: CarbideVm = CarbideVm::with_value_limit(value_limit);
+            let failure: Option<VmError> = vm.execute(&program).err().map(|error: ExecutionError| error.kind());
+            assert_eq!(
+                failure,
+                (!fits).then_some(VmError::ValueTooLarge(value_limit)),
+                "{value_count}"
+            );
+        }
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "the call stack exceeds its limit")]
     fn test_calling_beyond_the_limit_panics_in_debug_builds() {
@@ -323,5 +451,85 @@ mod tests {
                 function.end(FrameLayout::of_parameters(Arity::NONE), StackLimit::new(0, 1))
             });
         CarbideVm::new().execute(&builder.finish(main)).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "expected a collection")]
+    fn test_an_element_is_only_taken_from_a_collection() {
+        let mut builder: ProgramBuilder = ProgramBuilder::new();
+        let main: FunctionIndex =
+            builder.build_function(Program::name("main"), |mut function: OpenFunction<'_, '_>| {
+                let constant: ConstantIndex = function.add_constant(Value::Void);
+                function.emit(OpCode::PushConstant(constant));
+                function.emit(OpCode::SetLocal(LocalSlot::FIRST));
+                function.emit(OpCode::TakeFirst(LocalSlot::FIRST));
+                function.emit(OpCode::Return);
+                function.end(
+                    FrameLayout::of_parameters(Arity::NONE).with_locals_before(LocalSlot::FIRST.next()),
+                    StackLimit::new(3, 1),
+                )
+            });
+        let program: Program = builder.finish(main);
+        let _ = CarbideVm::new().execute(&program);
+    }
+
+    impl Program {
+        /// `main()` moves `collection` to a local variable, and takes elements from it until it is empty. It gives
+        /// the list of what it took.
+        fn draining(collection: Value) -> Program {
+            let takes_two: bool = matches!(collection, Value::Map(_));
+            let mut builder: ProgramBuilder = ProgramBuilder::new();
+            let main: FunctionIndex =
+                builder.build_function(Program::name("main"), |mut function: OpenFunction<'_, '_>| {
+                    let remaining: LocalSlot = LocalSlot::FIRST;
+                    let taken: LocalSlot = remaining.next();
+                    let constant: ConstantIndex = function.add_constant(collection.clone());
+                    function.emit(OpCode::PushConstant(constant));
+                    function.emit(OpCode::SetLocal(remaining));
+                    function.emit_list(Arity::NONE, NodePosition::at(0));
+                    function.emit(OpCode::SetLocal(taken));
+                    let start: LoopStart<'_> = function.start_loop();
+                    function.emit(OpCode::GetLocal(remaining));
+                    let exit: OpenJump<'_> = function.emit_jump(JumpKind::IfEmpty);
+                    function.emit(OpCode::GetLocal(taken));
+                    function.emit(OpCode::TakeFirst(remaining));
+                    if takes_two {
+                        function.emit_list(Arity::TWO, NodePosition::at(1));
+                    }
+                    function.emit_collection(CollectionFunction::ListAppend, NodePosition::at(2));
+                    function.emit(OpCode::SetLocal(taken));
+                    function.emit_jump_back(start);
+                    function.land_here(exit);
+                    function.emit(OpCode::GetLocal(taken));
+                    function.emit(OpCode::Return);
+                    function.end(
+                        FrameLayout::of_parameters(Arity::NONE).with_locals_before(taken.next()),
+                        StackLimit::new(8, 1),
+                    )
+                });
+            builder.finish(main)
+        }
+    }
+
+    #[test]
+    fn test_loops_take_the_elements_of_each_collection_in_order() {
+        let numbers = |numbers: &[i64]| Value::List(numbers.iter().copied().map(Value::Int).collect());
+        let set: Value = Value::Set([Value::Int(2), Value::Int(1)].into_iter().collect());
+        let map: Value = Value::Map(
+            [(Value::Int(2), Value::Int(20)), (Value::Int(1), Value::Int(10))]
+                .into_iter()
+                .collect(),
+        );
+        for (collection, taken) in [
+            (numbers(&[]), numbers(&[])),
+            (numbers(&[2, 1]), numbers(&[2, 1])),
+            (set, numbers(&[1, 2])),
+            (
+                map,
+                Value::List([numbers(&[1, 10]), numbers(&[2, 20])].into_iter().collect()),
+            ),
+        ] {
+            assert_eq!(CarbideVm::new().execute(&Program::draining(collection)), Ok(taken));
+        }
     }
 }

@@ -4,6 +4,7 @@
 
 mod arity;
 mod builtin;
+mod collection;
 mod error;
 mod keyword;
 mod kind;
@@ -14,12 +15,14 @@ mod part_list;
 mod registry;
 mod source_map;
 mod span;
+mod spelling;
 mod type_id;
 mod unprintable;
 mod word;
 
 pub use arity::Arity;
 pub use builtin::Builtin;
+pub use collection::{CollectionFunction, FoldKind, OptionVariant, SpecialForm, TypeConstructor};
 pub use error::{NameError, TypeError};
 pub use keyword::Keyword;
 pub use kind::{
@@ -33,6 +36,7 @@ pub use part_list::{PartList, VacantPart};
 pub use registry::TypeRegistry;
 pub use source_map::{NodeLocation, SourceMap};
 pub use span::{SourcePosition, Span, LINE_BREAK};
+pub use spelling::TypeSpelling;
 pub use type_id::TypeId;
 pub use unprintable::ShownCharacter;
 pub use word::SourceWord;

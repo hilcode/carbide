@@ -64,7 +64,7 @@ impl FloatType {
         }
     }
 
-    /// Fails for a negative number. The root of `-0.0` is `-0.0`, and that of `NaN` is `NaN`.
+    /// Fails for a negative number. The root of `NaN` is `NaN`.
     fn square_root(self, number: f64) -> Result<f64, VmError> {
         if number < 0.0 {
             return Err(VmError::NegativeSquareRoot);
@@ -133,7 +133,7 @@ impl BuiltinCall {
                 let &Value::Float(number): &Value = value else {
                     panic!("`sqrt` takes a float, found {value:?}");
                 };
-                Value::Float(float_type.square_root(number)?)
+                Value::float(float_type.square_root(number.get())?)
             }
         })
     }
@@ -148,6 +148,8 @@ impl BuiltinCall {
             }
             BinaryOperation::Equal => Value::Bool(Self::equal(left, right)),
             BinaryOperation::NotEqual => Value::Bool(!Self::equal(left, right)),
+            BinaryOperation::And => Value::Bool(left.expect_bool() && right.expect_bool()),
+            BinaryOperation::Or => Value::Bool(left.expect_bool() || right.expect_bool()),
             BinaryOperation::Xor => Value::Bool(left.expect_bool() ^ right.expect_bool()),
         })
     }
@@ -173,7 +175,7 @@ impl BuiltinCall {
                 Value::UInt128(u128::compute(operation, left, right)?)
             }
             (NumberType::Float(float_type), &Value::Float(left), &Value::Float(right)) => {
-                Value::Float(float_type.arithmetic(operation, left, right))
+                Value::float(float_type.arithmetic(operation, left.get(), right.get()))
             }
             _ => panic!("arithmetic does not apply to {left:?} and {right:?}"),
         })
@@ -241,7 +243,7 @@ mod tests {
                 }
                 PrimitiveType::U128 => [0, 1, u128::MAX].map(Value::UInt128).to_vec(),
                 PrimitiveType::F32 | PrimitiveType::F64 => [f64::MIN, -1.0, 0.0, f64::MAX, f64::INFINITY, f64::NAN]
-                    .map(Value::Float)
+                    .map(Value::float)
                     .to_vec(),
                 PrimitiveType::Char => vec![Value::Char('a')],
                 PrimitiveType::String => vec![Value::String("a".into())],
@@ -378,34 +380,34 @@ mod tests {
         ];
         for (builtin, expected) in cases {
             assert_eq!(
-                BuiltinCall::evaluate(builtin, operand_type, &[Value::Float(5.5), Value::Float(2.0)]),
-                Ok(Value::Float(expected))
+                BuiltinCall::evaluate(builtin, operand_type, &[Value::float(5.5), Value::float(2.0)]),
+                Ok(Value::float(expected))
             );
         }
         assert_eq!(
-            BuiltinCall::evaluate(Builtin::Divide, operand_type, &[Value::Float(1.0), Value::Float(0.0)]),
-            Ok(Value::Float(f64::INFINITY))
+            BuiltinCall::evaluate(Builtin::Divide, operand_type, &[Value::float(1.0), Value::float(0.0)]),
+            Ok(Value::float(f64::INFINITY))
         );
-        let maximum: Value = Value::Float(f64::from(f32::MAX));
+        let maximum: Value = Value::float(f64::from(f32::MAX));
         assert_eq!(
             BuiltinCall::evaluate(Builtin::Add, PrimitiveType::F32, &[maximum.clone(), maximum]),
-            Ok(Value::Float(f64::INFINITY))
+            Ok(Value::float(f64::INFINITY))
         );
     }
 
     #[test]
     fn test_square_roots() {
         let root: fn(PrimitiveType, f64) -> Result<Value, VmError> = |operand_type: PrimitiveType, number: f64| {
-            BuiltinCall::evaluate(Builtin::SquareRoot, operand_type, &[Value::Float(number)])
+            BuiltinCall::evaluate(Builtin::SquareRoot, operand_type, &[Value::float(number)])
         };
-        assert_eq!(root(PrimitiveType::F64, 16.0), Ok(Value::Float(4.0)));
-        assert_eq!(root(PrimitiveType::F64, 0.0), Ok(Value::Float(0.0)));
+        assert_eq!(root(PrimitiveType::F64, 16.0), Ok(Value::float(4.0)));
+        assert_eq!(root(PrimitiveType::F64, 0.0), Ok(Value::float(0.0)));
         assert_eq!(
             root(PrimitiveType::F32, 2.0),
-            Ok(Value::Float(f64::from(2.0_f32.sqrt())))
+            Ok(Value::float(f64::from(2.0_f32.sqrt())))
         );
         assert_eq!(root(PrimitiveType::F64, -1.0), Err(VmError::NegativeSquareRoot));
-        assert!(matches!(root(PrimitiveType::F64, f64::NAN), Ok(Value::Float(result)) if result.is_nan()));
+        assert!(matches!(root(PrimitiveType::F64, f64::NAN), Ok(Value::Float(result)) if result.get().is_nan()));
     }
 
     #[test]
@@ -415,7 +417,7 @@ mod tests {
             (PrimitiveType::U64, Value::UInt(1), Value::UInt(2)),
             (PrimitiveType::I128, Value::Int128(1), Value::Int128(2)),
             (PrimitiveType::U128, Value::UInt128(1), Value::UInt128(2)),
-            (PrimitiveType::F64, Value::Float(1.0), Value::Float(2.0)),
+            (PrimitiveType::F64, Value::float(1.0), Value::float(2.0)),
             (PrimitiveType::Char, Value::Char('a'), Value::Char('b')),
         ];
         let builtins: [(Builtin, [bool; 3]); 4] = [
@@ -449,7 +451,7 @@ mod tests {
             (PrimitiveType::U64, Value::UInt(1), Value::UInt(2)),
             (PrimitiveType::I128, Value::Int128(1), Value::Int128(2)),
             (PrimitiveType::U128, Value::UInt128(1), Value::UInt128(2)),
-            (PrimitiveType::F64, Value::Float(1.0), Value::Float(2.0)),
+            (PrimitiveType::F64, Value::float(1.0), Value::float(2.0)),
             (PrimitiveType::Char, Value::Char('a'), Value::Char('b')),
             (
                 PrimitiveType::String,
@@ -484,7 +486,7 @@ mod tests {
 
     #[test]
     fn test_not_a_number_has_no_order_and_equals_nothing() {
-        let pair: [Value; 2] = [Value::Float(f64::NAN), Value::Float(f64::NAN)];
+        let pair: [Value; 2] = [Value::float(f64::NAN), Value::float(f64::NAN)];
         let cases: [(Builtin, bool); 4] = [
             (Builtin::LessThanOrEqual, false),
             (Builtin::GreaterThanOrEqual, false),

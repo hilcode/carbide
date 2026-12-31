@@ -38,6 +38,18 @@ impl InstructionAddress {
         JumpOffset(target.0 - self.0 - 1)
     }
 
+    /// Where a backward jump lands that is taken when this is the address of the instruction after it.
+    #[must_use]
+    pub(crate) const fn offset_back_by(self, offset: JumpOffset) -> Self {
+        Self(self.0 - offset.0)
+    }
+
+    /// The offset of a backward jump at this address that lands on `target`, which does not come after it.
+    #[must_use]
+    pub(crate) const fn offset_back_to(self, target: Self) -> JumpOffset {
+        JumpOffset(self.0 + 1 - target.0)
+    }
+
     /// The instruction of `instructions` at this address.
     #[must_use]
     pub(crate) fn select<Instruction>(self, instructions: &[Instruction]) -> &Instruction {
@@ -50,7 +62,7 @@ impl InstructionAddress {
     }
 }
 
-/// How many instructions a jump skips. Jumps only go forward, because programs have no loops.
+/// How many instructions a jump skips, forward or, to repeat a loop, backward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JumpOffset(u32);
 

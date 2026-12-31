@@ -1,6 +1,6 @@
 use crate::error::{CheckError, CheckErrorKind};
 use crate::lookup::TypeLookup;
-use carbide_parser::{EnumDeclaration, NewTypeDeclaration, Spanned, StructDeclaration};
+use carbide_parser::{EnumDeclaration, NewTypeDeclaration, Spanned, StructDeclaration, TypeExpression};
 use carbide_types::{
     EnumDef, EnumDefBuilder, EnumName, FieldName, NewTypeDef, Span, StructDef, StructDefBuilder, StructName, TypeError,
     TypeId, TypeName, TypeRegistry, VacantField, VacantVariant, VariantName, VariantRefusal,
@@ -70,7 +70,7 @@ impl<'registry> TypeRegistrar<'registry> {
                 .item()
                 .payload_types()
                 .iter()
-                .map(|payload_type: &Spanned<TypeName>| self.lookup().resolve(payload_type))
+                .map(|payload_type: &TypeExpression| self.lookup().resolve(payload_type))
                 .collect::<Result<_, CheckError>>()?;
             vacant_variant.declare(payload_type_ids);
         }
@@ -94,8 +94,14 @@ impl<'registry> TypeRegistrar<'registry> {
 
     /// The registry's answer about a type name, with a refusal reported at `span`.
     fn as_check_result<Output>(result: Result<Output, TypeError>, span: Span) -> Result<Output, CheckError> {
-        result.map_err(|TypeError::TypeNameAlreadyRegistered(type_name): TypeError| {
-            CheckErrorKind::DuplicateType(type_name).at(span)
+        result.map_err(|error: TypeError| {
+            let kind: CheckErrorKind = match error {
+                TypeError::TypeNameAlreadyRegistered(type_name) => CheckErrorKind::DuplicateType(type_name),
+                TypeError::BuiltinTypeName(type_constructor) => {
+                    CheckErrorKind::BuiltinTypeRedefinition(type_constructor)
+                }
+            };
+            kind.at(span)
         })
     }
 }
@@ -167,7 +173,7 @@ mod tests {
 
     #[test]
     fn test_types_cannot_be_used_before_they_are_defined() {
-        let cases: [(&str, &str); 5] = [
+        let cases: [(&str, &str); 6] = [
             (
                 "(new-type A B) (struct B)",
                 "1:13: Type `B` is not defined at this point",
@@ -177,20 +183,74 @@ mod tests {
                 "1:20: Type `Node` is not defined at this point",
             ),
             (
-                "(enum List (Cons Int32 List))",
-                "1:24: Type `List` is not defined at this point",
+                "(enum Chain (Cons Int32 Chain))",
+                "1:25: Type `Chain` is not defined at this point",
             ),
             (
                 "(function f ((a A)) Int32 1i32)",
                 "1:17: Type `A` is not defined at this point",
             ),
             ("(function f () A 1i32)", "1:16: Type `A` is not defined at this point"),
+            (
+                "(struct Node (children (List Node)))",
+                "1:30: Type `Node` is not defined at this point",
+            ),
         ];
         assert_eq!(
             Checker::reject("(function f () Int32 (let ((a (A))) 1i32)) (struct A)"),
             "1:32: Constructor `A` is not defined at this point"
         );
         for (source, message) in cases {
+            assert_eq!(Checker::reject(source), message);
+        }
+    }
+
+    #[test]
+    fn test_types_that_a_type_constructor_makes_can_be_parts_of_types() {
+        let module: Module = Checker::accept(
+            "(struct Bag (words (List String)) (counts (Map String Word64)) (seen (Set Char)))
+             (enum Maybe (Nested (Option (List (Option Int32)))))
+             (new-type Names (List String))",
+        );
+        assert_eq!(module.defined_type_ids().len(), 3);
+    }
+
+    #[test]
+    fn test_wrong_types_made_by_a_type_constructor_are_rejected() {
+        for (source, message) in [
+            (
+                "(struct List)",
+                "1:9: `List` is a built-in type and cannot be defined again",
+            ),
+            (
+                "(enum Option (None))",
+                "1:7: `Option` is a built-in type and cannot be defined again",
+            ),
+            (
+                "(new-type Map Int32)",
+                "1:11: `Map` is a built-in type and cannot be defined again",
+            ),
+            (
+                "(new-type A (Int32 Char))",
+                "1:13: Type `Int32` takes no type arguments",
+            ),
+            (
+                "(new-type A (Pair Char))",
+                "1:13: Type `Pair` is not defined at this point",
+            ),
+            (
+                "(new-type A (Map Char))",
+                "1:13: Wrong number of type arguments for `Map`: expected 2, found 1",
+            ),
+            (
+                "(new-type A List)",
+                "1:13: Wrong number of type arguments for `List`: expected 1, found 0",
+            ),
+            (
+                "(new-type A (Option Char Char))",
+                "1:13: Wrong number of type arguments for `Option`: expected 1, found 2",
+            ),
+        ] {
             assert_eq!(Checker::reject(source), message);
         }
     }

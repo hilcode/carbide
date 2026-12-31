@@ -1,21 +1,22 @@
 use crate::error::ParseError;
 use crate::error::ParseErrorKind;
 use crate::span::Spanned;
+use crate::syntax::CalleeName;
 use crate::syntax::ConstructorName;
 use crate::syntax::QualifiedVariant;
+use carbide_types::CollectionFunction;
 use carbide_types::EnumName;
 use carbide_types::Keyword;
 use carbide_types::NameError;
 use carbide_types::NameRule;
 use carbide_types::Span;
+use carbide_types::SpecialForm;
+use carbide_types::TypeConstructor;
 use carbide_types::TypeName;
 use carbide_types::VariantName;
 use smol_str::SmolStr;
-#[cfg(test)]
 use std::fmt::Display;
-#[cfg(test)]
 use std::fmt::Formatter;
-#[cfg(test)]
 use std::fmt::Result as FmtResult;
 
 pub(crate) const QUALIFIER_SEPARATOR: &str = "::";
@@ -32,11 +33,25 @@ pub(crate) struct Symbol(Spelling);
 enum Spelling {
     Plain(SmolStr),
     Qualified(QualifiedVariant),
+    Builtin(QualifiedBuiltin),
+}
+
+/// A built-in function that is qualified by the type that it works on, such as `List::size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum QualifiedBuiltin {
+    Function(CollectionFunction),
+    Form(SpecialForm),
 }
 
 impl Symbol {
     pub(crate) fn new(text: &str) -> Result<Self, NameError> {
+        if let Some(builtin) = Self::qualified_builtin(text) {
+            return Ok(Self(Spelling::Builtin(builtin)));
+        }
         let spelling: Spelling = match text.split_once(QUALIFIER_SEPARATOR) {
+            Some((qualifier, name)) if Self::has_functions(qualifier) && !NameRule::is_capitalized(name) => {
+                return Err(NameError::UnknownBuiltin(text.into()));
+            }
             Some((qualifier, name)) => Spelling::Qualified(QualifiedVariant::new(
                 EnumName::new(qualifier)?,
                 VariantName::new(name)?,
@@ -44,6 +59,38 @@ impl Symbol {
             None => Spelling::Plain(NameRule::Word.normalized(text)?),
         };
         Ok(Self(spelling))
+    }
+
+    /// The built-in function that `text` names with its type, if it does.
+    fn qualified_builtin(text: &str) -> Option<QualifiedBuiltin> {
+        if !text.contains(QUALIFIER_SEPARATOR) {
+            return None;
+        }
+        CollectionFunction::from_name(text)
+            .map(QualifiedBuiltin::Function)
+            .or_else(|| SpecialForm::from_name(text).map(QualifiedBuiltin::Form))
+    }
+
+    /// Whether `qualifier` names a built-in type that has built-in functions.
+    fn has_functions(qualifier: &str) -> bool {
+        TypeConstructor::from_name(qualifier).is_some_and(TypeConstructor::has_functions)
+    }
+
+    /// The form that this word is the head of, if it is one with rules of its own.
+    pub(crate) fn special_form(&self) -> Option<SpecialForm> {
+        match &self.0 {
+            Spelling::Plain(word) => SpecialForm::from_name(word),
+            Spelling::Builtin(QualifiedBuiltin::Form(form)) => Some(*form),
+            Spelling::Builtin(QualifiedBuiltin::Function(_)) | Spelling::Qualified(_) => None,
+        }
+    }
+
+    /// The function that this word names.
+    pub(crate) fn into_callee_name(self) -> Result<CalleeName, ParseErrorKind> {
+        match self.0 {
+            Spelling::Builtin(QualifiedBuiltin::Function(function)) => Ok(CalleeName::Collection(function)),
+            spelling => Self(spelling).into_name().map(CalleeName::Unqualified),
+        }
     }
 
     /// The symbol that `text` spells, for tests that know it to be well-formed.
@@ -57,6 +104,7 @@ impl Symbol {
         match self.0 {
             Spelling::Plain(word) => Ok(Name::try_from(word)?),
             Spelling::Qualified(variant) => Err(ParseErrorKind::QualifiedName(variant)),
+            Spelling::Builtin(builtin) => Err(ParseErrorKind::BuiltinAsName(builtin.to_string())),
         }
     }
 
@@ -65,6 +113,7 @@ impl Symbol {
         Ok(match self.0 {
             Spelling::Plain(word) => ConstructorName::Type(TypeName::new(word)?),
             Spelling::Qualified(variant) => ConstructorName::Variant(variant),
+            Spelling::Builtin(builtin) => return Err(NameError::NotCapitalized(builtin.to_string().into())),
         })
     }
 
@@ -73,13 +122,14 @@ impl Symbol {
         match &self.0 {
             Spelling::Plain(word) => NameRule::is_capitalized(word),
             Spelling::Qualified(_) => true,
+            Spelling::Builtin(_) => false,
         }
     }
 
     pub(crate) fn keyword(&self) -> Option<Keyword> {
         match &self.0 {
             Spelling::Plain(word) => Keyword::from_text(word),
-            Spelling::Qualified(_) => None,
+            Spelling::Qualified(_) | Spelling::Builtin(_) => None,
         }
     }
 }
@@ -90,6 +140,16 @@ impl Display for Symbol {
         match &self.0 {
             Spelling::Plain(word) => word.fmt(formatter),
             Spelling::Qualified(variant) => variant.fmt(formatter),
+            Spelling::Builtin(builtin) => builtin.fmt(formatter),
+        }
+    }
+}
+
+impl Display for QualifiedBuiltin {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Function(function) => function.fmt(formatter),
+            Self::Form(form) => form.fmt(formatter),
         }
     }
 }
@@ -118,6 +178,24 @@ impl Spanned<Symbol> {
         let name: Name = self
             .into_item()
             .into_name()
+            .map_err(|kind: ParseErrorKind| kind.at(span))?;
+        Ok(Spanned::new(name, span))
+    }
+
+    /// A constructor if the symbol is capitalized and otherwise the function that it names.
+    pub(crate) fn callee_or_constructor(self) -> Result<NameOrConstructor<CalleeName>, ParseError> {
+        if self.item().is_capitalized() {
+            return self.constructor_name().map(NameOrConstructor::Constructor);
+        }
+        self.callee_name().map(NameOrConstructor::Name)
+    }
+
+    /// The name of a function, which may be a built-in one that is qualified by its type.
+    pub(crate) fn callee_name(self) -> Result<Spanned<CalleeName>, ParseError> {
+        let span: Span = self.span();
+        let name: CalleeName = self
+            .into_item()
+            .into_callee_name()
             .map_err(|kind: ParseErrorKind| kind.at(span))?;
         Ok(Spanned::new(name, span))
     }
@@ -194,6 +272,18 @@ mod tests {
     }
 
     #[test]
+    fn test_built_in_functions_are_qualified_by_their_type() {
+        for text in ["List::size", "Map::insert", "Set::insert", "List::map", "Map::fold"] {
+            let symbol: Symbol = Symbol::of(text);
+            assert_eq!(symbol.to_string(), text);
+            assert!(!symbol.is_capitalized(), "{text}");
+        }
+        for text in ["List::insert", "Map::first", "Set::get"] {
+            assert_eq!(Symbol::new(text), Err(NameError::UnknownBuiltin(text.into())), "{text}");
+        }
+    }
+
+    #[test]
     fn test_names_may_contain_combining_marks() {
         for text in ["q\u{301}", "\u{915}\u{94D}\u{937}"] {
             assert_eq!(Symbol::of(text).to_string(), text);
@@ -242,9 +332,11 @@ mod tests {
                 VariantName::new("Some").unwrap(),
             )))
         );
-        assert_eq!(
-            Symbol::of("circle").into_constructor_name(),
-            Err(NameError::NotCapitalized("circle".into()))
-        );
+        for text in ["circle", "List::size", "List::map"] {
+            assert_eq!(
+                Symbol::of(text).into_constructor_name(),
+                Err(NameError::NotCapitalized(text.into()))
+            );
+        }
     }
 }

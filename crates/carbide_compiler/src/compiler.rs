@@ -52,6 +52,7 @@ mod tests {
     use carbide_checker::Checker;
     use carbide_parser::DefinitionTree;
     use carbide_types::{Span, VariantIndex};
+    use carbide_vm::ValueLimit;
     use carbide_vm::{CarbideVm, ExecutionError, OpCode, StackLimit, Value, VmError};
 
     impl Compiler {
@@ -158,8 +159,8 @@ mod tests {
             ("Word32", "32u32", Value::UInt(32)),
             ("Word64", "64u64", Value::UInt(64)),
             ("Word128", "128u128", Value::UInt128(128)),
-            ("Float32", "1.5f32", Value::Float(1.5)),
-            ("Float64", "2.5f64", Value::Float(2.5)),
+            ("Float32", "1.5f32", Value::float(1.5)),
+            ("Float64", "2.5f64", Value::float(2.5)),
             ("Char", "'x'", Value::Char('x')),
             ("String", "\"hello\"", Value::String("hello".into())),
         ];
@@ -177,12 +178,62 @@ mod tests {
         assert_eq!(Compiler::evaluate("Int32", "(% (/ -9i32 2i32) 3i32)"), Value::Int(-1));
         assert_eq!(
             Compiler::evaluate("Float64", "(sqrt (/ 32.0f64 2.0f64))"),
-            Value::Float(4.0)
+            Value::float(4.0)
         );
         assert_eq!(
             Compiler::evaluate("Float32", "(+ 0.1f32 0.2f32)"),
-            Value::Float(f64::from(0.1_f32 + 0.2_f32))
+            Value::float(f64::from(0.1_f32 + 0.2_f32))
         );
+    }
+
+    #[test]
+    fn test_no_value_holds_more_than_the_limit() {
+        // A list of `2^doublings` elements.
+        let doubled = |doublings: u32| {
+            (0..doublings).fold(String::from("(list 1i32)"), |list: String, _: u32| {
+                format!("(twice {list})")
+            })
+        };
+        let run = |return_type: &str, body: &str| {
+            Compiler::run(&format!(
+                "(struct Box (items (List Int32)))
+                 (function twice ((x (List Int32))) (List Int32) (List::concat x x))
+                 (function main () {return_type} {body})"
+            ))
+            .map(|_: Value| ())
+        };
+        let largest: String = doubled(24);
+        assert_eq!(run("(List Int32)", &largest), Ok(()));
+        for (return_type, body) in [
+            ("(List Int32)", doubled(25)),
+            ("Box", format!("(Box {largest})")),
+            ("(Option (List Int32))", format!("(Option::Some {largest})")),
+            ("(List (List Int32))", format!("(list {largest})")),
+        ] {
+            assert_eq!(
+                run(return_type, &body),
+                Err(VmError::ValueTooLarge(ValueLimit::default())),
+                "{return_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_there_is_only_one_zero() {
+        for (return_type, body) in [
+            ("Float32", "(/ 1.0f32 -0.0f32)"),
+            ("Float64", "(/ 1.0f64 -0.0f64)"),
+            ("Float64", "(/ 1.0f64 (* -1.0f64 0.0f64))"),
+            ("Float64", "(/ 1.0f64 (sqrt -0.0f64))"),
+            // Too small to be told apart from zero.
+            ("Float64", "(/ 1.0f64 (* -1e-200f64 1e-200f64))"),
+        ] {
+            assert_eq!(
+                Compiler::evaluate(return_type, body),
+                Value::float(f64::INFINITY),
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -375,7 +426,7 @@ mod tests {
         );
         assert_eq!(
             Compiler::evaluate_with_types("Point", "(Point 1.0f64 2.0f64)"),
-            Compiler::structure_of(vec![Value::Float(1.0), Value::Float(2.0)])
+            Compiler::structure_of(vec![Value::float(1.0), Value::float(2.0)])
         );
     }
 
@@ -386,12 +437,12 @@ mod tests {
         for (access, expected) in [("line.start.x", 1.0), ("line.start.y", 2.0), ("line.end.x", 3.0)] {
             assert_eq!(
                 Compiler::evaluate_with_types("Float64", &body(access)),
-                Value::Float(expected)
+                Value::float(expected)
             );
         }
         assert_eq!(
             Compiler::evaluate_with_types("Point", &body("line.end")),
-            Compiler::structure_of(vec![Value::Float(3.0), Value::Float(4.0)])
+            Compiler::structure_of(vec![Value::float(3.0), Value::float(4.0)])
         );
     }
 
@@ -399,29 +450,29 @@ mod tests {
     fn test_new_types_are_stored_as_the_values_that_they_wrap() {
         assert_eq!(
             Compiler::evaluate_with_types("Distance", "(Distance (Meters 2.5f64))"),
-            Value::Float(2.5)
+            Value::float(2.5)
         );
         assert_eq!(
             Compiler::evaluate_with_types(
                 "Float64",
                 "(match (Distance (Meters 1.5f64)) ((Distance (Meters value)) (+ value 1.0f64)))"
             ),
-            Value::Float(2.5)
+            Value::float(2.5)
         );
         assert_eq!(
             Compiler::evaluate_with_types("Meters", "(match (Distance (Meters 1.5f64)) ((Distance inner) inner))"),
-            Value::Float(1.5)
+            Value::float(1.5)
         );
     }
 
     #[test]
     fn test_enum_variants_with_zero_one_and_many_values() {
         let cases: [(&str, u16, Vec<Value>); 3] = [
-            ("(Shape::Circle 1.0f64)", 0, vec![Value::Float(1.0)]),
+            ("(Shape::Circle 1.0f64)", 0, vec![Value::float(1.0)]),
             (
                 "(Shape::Rectangle 1.0f64 2.0f64)",
                 1,
-                vec![Value::Float(1.0), Value::Float(2.0)],
+                vec![Value::float(1.0), Value::float(2.0)],
             ),
             ("Shape::Dot", 2, Vec::new()),
         ];
@@ -445,7 +496,7 @@ mod tests {
                 "(match {shape} ((Shape::Circle radius) (* radius radius)) \
                  ((Shape::Rectangle width height) (* width height)) (Shape::Dot 0.0f64))"
             );
-            assert_eq!(Compiler::evaluate_with_types("Float64", &body), Value::Float(expected));
+            assert_eq!(Compiler::evaluate_with_types("Float64", &body), Value::float(expected));
         }
     }
 
@@ -471,7 +522,7 @@ mod tests {
         );
         assert_eq!(
             Compiler::evaluate_with_types("Float64", "(match Empty (Empty 1.0f64))"),
-            Value::Float(1.0)
+            Value::float(1.0)
         );
         assert_eq!(
             Compiler::evaluate_with_types(
@@ -479,7 +530,7 @@ mod tests {
                 "(match (Line (Point 1.0f64 2.0f64) (Point 3.0f64 4.0f64)) \
                  ((Line (Point a b) (Point c d)) (- (- d c) (- b a))))"
             ),
-            Value::Float(0.0)
+            Value::float(0.0)
         );
     }
 
@@ -513,7 +564,7 @@ mod tests {
                      ((Shape::Rectangle w h) w))) \
                    ((Shape::Rectangle w h) w) (Shape::Dot 0.0f64)))"
             ),
-            Value::Float(3.0)
+            Value::float(3.0)
         );
     }
 
@@ -656,6 +707,20 @@ mod tests {
     }
 
     #[test]
+    fn test_a_map_or_fold_takes_at_most_eight_instructions() {
+        let loops: String = (0..100).fold(String::from("(list true)"), |list: String, _: i32| {
+            format!("(List::map not (List::map not {list}))")
+        });
+        let source: String = format!("(function main () Bool (List::fold and true {loops}))");
+        let module: Module = Compiler::check(&source);
+        let loop_count: usize = 201;
+        let limit: usize = 4 * Compiler::node_count(&module) + 4 * loop_count + module.functions().len();
+        let program: Program = Compiler::compile(&module, &FunctionName::new("main").unwrap()).unwrap();
+        assert!(program.instructions().len() <= limit);
+        assert_eq!(CarbideVm::new().execute(&program), Ok(Value::Bool(true)));
+    }
+
+    #[test]
     fn test_nested_patterns_match_only_their_own_value() {
         let source: fn(&str) -> String = |value: &str| {
             format!(
@@ -715,5 +780,92 @@ mod tests {
         let program: Program = Compiler::compile_main(&source);
         assert_eq!(program.stack_limit(), StackLimit::new(LENGTH + 1, LENGTH + 1));
         assert_eq!(CarbideVm::new().execute(&program), Ok(Value::Int(LENGTH as i64 - 1)));
+    }
+
+    #[test]
+    fn test_collections_and_options_are_built() {
+        let numbers = |numbers: &[i64]| Value::List(numbers.iter().copied().map(Value::Int).collect());
+        assert_eq!(Compiler::evaluate("(List Int32)", "(list 1i32 2i32)"), numbers(&[1, 2]));
+        assert_eq!(Compiler::evaluate("(List Int32)", "(empty (List Int32))"), numbers(&[]));
+        assert_eq!(
+            Compiler::evaluate("(Set Int32)", "(Set::insert (empty (Set Int32)) 1i32)"),
+            Value::Set([Value::Int(1)].into_iter().collect())
+        );
+        assert_eq!(
+            Compiler::evaluate("(Map Int32 Bool)", "(Map::insert (empty (Map Int32 Bool)) 1i32 true)"),
+            Value::Map([(Value::Int(1), Value::Bool(true))].into_iter().collect())
+        );
+        assert_eq!(
+            Compiler::evaluate("(Option Int32)", "(Option::Some 1i32)"),
+            Value::some(Value::Int(1))
+        );
+        assert_eq!(
+            Compiler::evaluate("(Option Int32)", "(Option::None Int32)"),
+            Value::none()
+        );
+    }
+
+    #[test]
+    fn test_map_and_fold_apply_each_kind_of_function_to_every_element() {
+        const FUNCTIONS: &str = "(function double ((x Int32)) Int32 (* x 2i32))
+             (function entry ((sum Int32) (key Int32) (value Int32)) Int32 (+ (* sum 10i32) (+ key value)))";
+        for (return_type, body, expected) in [
+            (
+                "(List Int32)",
+                "(List::map double (empty (List Int32)))",
+                "(empty (List Int32))",
+            ),
+            (
+                "(List Int32)",
+                "(List::map double (list 1i32 2i32))",
+                "(list 2i32 4i32)",
+            ),
+            ("(List Bool)", "(List::map not (list true))", "(list false)"),
+            (
+                "(List Word64)",
+                "(List::map List::size (list (list 1i32) (empty (List Int32))))",
+                "(list 1u64 0u64)",
+            ),
+            ("Int32", "(List::fold - 10i32 (list 1i32 2i32))", "7i32"),
+            (
+                "Int32",
+                "(Set::fold + 0i32 (Set::insert (empty (Set Int32)) 5i32))",
+                "5i32",
+            ),
+            (
+                "Int32",
+                "(Map::fold entry 0i32 (Map::insert (Map::insert (empty (Map Int32 Int32)) 3i32 4i32) 1i32 2i32))",
+                "37i32",
+            ),
+            (
+                "(List Int32)",
+                "(List::fold List::append (empty (List Int32)) (list 1i32))",
+                "(list 1i32)",
+            ),
+            (
+                "(Map Int32 Bool)",
+                "(Map::fold Map::insert (empty (Map Int32 Bool)) (Map::insert (empty (Map Int32 Bool)) 1i32 true))",
+                "(Map::insert (empty (Map Int32 Bool)) 1i32 true)",
+            ),
+            (
+                "(List Int32)",
+                "(let ((a 1i32)) (List::map double (List::map double (list a (List::fold + a (list a))))))",
+                "(list 4i32 8i32)",
+            ),
+        ] {
+            let source: String = format!("{FUNCTIONS} (function main () {return_type} {body})");
+            let value: Value = Compiler::run(&source).expect(body);
+            let expected: Value = Compiler::run(&format!("(function main () {return_type} {expected})")).expect(body);
+            assert_eq!(value, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn test_a_map_over_many_elements_needs_no_more_stack() {
+        let numbers: String = " 1i32".repeat(10_000);
+        let source: String = format!(
+            "(function same ((x Int32)) Int32 x) (function main () Int32 (List::fold + 0i32 (List::map same (list{numbers}))))"
+        );
+        assert_eq!(Compiler::run(&source), Ok(Value::Int(10_000)));
     }
 }

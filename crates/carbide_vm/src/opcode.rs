@@ -1,6 +1,6 @@
 use crate::address::{ConstantIndex, JumpOffset, LocalSlot};
-use crate::program::{EmittedBuiltin, EmittedCall};
-use carbide_types::{Arity, PartIndex, VariantIndex};
+use crate::program::{EmittedBuiltin, EmittedCall, EmittedCollection, EmittedConstruction};
+use carbide_types::{PartIndex, VariantIndex};
 
 /// One instruction. Every instruction is 64 bits, aligned to 64 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,14 +27,25 @@ pub enum OpCode {
         offset: JumpOffset,
     },
     /// Replaces that many values by a struct of them, in order.
-    MakeStruct(Arity),
+    MakeStruct(EmittedConstruction),
     /// Replaces `payload_count` values by a variant of an enum that holds them, in order.
     MakeEnum {
         variant_index: VariantIndex,
-        payload_count: Arity,
+        payload_count: EmittedConstruction,
     },
     /// Replaces a struct or enum value by one of its fields or payload values.
     GetField(PartIndex),
+    /// Replaces that many values by a list of them, in order.
+    MakeList(EmittedConstruction),
+    /// Replaces the arguments of a built-in function on collections by its result.
+    CallCollection(EmittedCollection),
+    /// Pops a collection and jumps if it is empty.
+    JumpIfEmpty(JumpOffset),
+    /// Removes the first element of the collection in a local variable, which is not empty, and pushes it. Of a map it
+    /// pushes the key and then the value.
+    TakeFirst(LocalSlot),
+    /// Jumps backward, to repeat a loop.
+    JumpBack(JumpOffset),
     /// Replaces the frame of the current function by its result.
     Return,
     /// Marks code that the checker proves unreachable: the failure of the last arm of an exhaustive `match`.

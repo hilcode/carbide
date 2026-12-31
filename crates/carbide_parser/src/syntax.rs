@@ -5,16 +5,25 @@ use crate::symbol::QUALIFIER_SEPARATOR;
 use crate::tree::SpannedNode;
 use crate::tree::SpannedTree;
 use carbide_ast::VariableName;
+use carbide_types::CollectionFunction;
 use carbide_types::FieldName;
+use carbide_types::FoldKind;
 use carbide_types::FunctionName;
 use carbide_types::NewTypeName;
 use carbide_types::StructName;
 use carbide_types::TypeName;
 use carbide_types::VariantName;
-use carbide_types::{EnumName, LiteralValue};
+use carbide_types::{EnumName, LiteralValue, OptionVariant, TypeConstructor};
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Result as FmtResult;
+
+/// A type as written, such as `Point` or `(Map String (List Int32))`, stored flat like an `Expression`. Each node
+/// names a type or a type constructor, and its children are the types that the constructor is applied to.
+pub type TypeExpression = SpannedTree<TypeName>;
+
+/// A node of a `TypeExpression`.
+pub type TypeExpressionNode<'tree> = SpannedNode<'tree, TypeName>;
 
 /// Everything defined by one source text, in source order.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -70,6 +79,24 @@ impl Display for QualifiedVariant {
     }
 }
 
+/// The name of a function as written where it is called, or where it is given to `List::map` or a `fold`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CalleeName {
+    /// A function of the program, or a built-in one whose name is not qualified, such as `+`.
+    Unqualified(FunctionName),
+    /// A built-in function on collections, such as `List::size`.
+    Collection(CollectionFunction),
+}
+
+impl Display for CalleeName {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Unqualified(name) => name.fmt(formatter),
+            Self::Collection(function) => function.fmt(formatter),
+        }
+    }
+}
+
 /// The name of a struct, new-type, or enum variant as written where a value is built or matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConstructorName {
@@ -77,6 +104,21 @@ pub enum ConstructorName {
     Type(TypeName),
     /// An enum variant, such as `Shape::Circle`.
     Variant(QualifiedVariant),
+}
+
+impl ConstructorName {
+    /// Which variant of the built-in `Option` this names, if it names one.
+    #[must_use]
+    pub fn option_variant(&self) -> Option<OptionVariant> {
+        let Self::Variant(variant): &Self = self else {
+            return None;
+        };
+        let enum_name: TypeName = TypeName::from(variant.enum_name());
+        if TypeConstructor::from_name(&enum_name) != Some(TypeConstructor::Option) {
+            return None;
+        }
+        OptionVariant::from_name(&variant.variant_name().to_string())
+    }
 }
 
 impl Display for ConstructorName {
@@ -100,11 +142,11 @@ pub enum Definition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewTypeDeclaration {
     name: Spanned<NewTypeName>,
-    wrapped_type: Spanned<TypeName>,
+    wrapped_type: TypeExpression,
 }
 
 impl NewTypeDeclaration {
-    pub(crate) const fn new(name: Spanned<NewTypeName>, wrapped_type: Spanned<TypeName>) -> Self {
+    pub(crate) const fn new(name: Spanned<NewTypeName>, wrapped_type: TypeExpression) -> Self {
         Self { name, wrapped_type }
     }
 
@@ -114,7 +156,7 @@ impl NewTypeDeclaration {
     }
 
     #[must_use]
-    pub const fn wrapped_type(&self) -> &Spanned<TypeName> {
+    pub const fn wrapped_type(&self) -> &TypeExpression {
         &self.wrapped_type
     }
 }
@@ -146,11 +188,11 @@ impl StructDeclaration {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDeclaration {
     name: Spanned<FieldName>,
-    declared_type: Spanned<TypeName>,
+    declared_type: TypeExpression,
 }
 
 impl FieldDeclaration {
-    pub(crate) const fn new(name: Spanned<FieldName>, declared_type: Spanned<TypeName>) -> Self {
+    pub(crate) const fn new(name: Spanned<FieldName>, declared_type: TypeExpression) -> Self {
         Self { name, declared_type }
     }
 
@@ -160,7 +202,7 @@ impl FieldDeclaration {
     }
 
     #[must_use]
-    pub const fn declared_type(&self) -> &Spanned<TypeName> {
+    pub const fn declared_type(&self) -> &TypeExpression {
         &self.declared_type
     }
 }
@@ -192,11 +234,11 @@ impl EnumDeclaration {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariantDeclaration {
     name: Spanned<VariantName>,
-    payload_types: Vec<Spanned<TypeName>>,
+    payload_types: Vec<TypeExpression>,
 }
 
 impl VariantDeclaration {
-    pub(crate) const fn new(name: Spanned<VariantName>, payload_types: Vec<Spanned<TypeName>>) -> Self {
+    pub(crate) const fn new(name: Spanned<VariantName>, payload_types: Vec<TypeExpression>) -> Self {
         Self { name, payload_types }
     }
 
@@ -206,7 +248,7 @@ impl VariantDeclaration {
     }
 
     #[must_use]
-    pub fn payload_types(&self) -> &[Spanned<TypeName>] {
+    pub fn payload_types(&self) -> &[TypeExpression] {
         &self.payload_types
     }
 }
@@ -216,7 +258,7 @@ impl VariantDeclaration {
 pub struct FunctionDeclaration {
     name: Spanned<FunctionName>,
     parameters: Vec<Spanned<Parameter>>,
-    return_type: Spanned<TypeName>,
+    return_type: TypeExpression,
     body: Expression,
 }
 
@@ -224,7 +266,7 @@ impl FunctionDeclaration {
     pub(crate) const fn new(
         name: Spanned<FunctionName>,
         parameters: Vec<Spanned<Parameter>>,
-        return_type: Spanned<TypeName>,
+        return_type: TypeExpression,
         body: Expression,
     ) -> Self {
         Self {
@@ -246,7 +288,7 @@ impl FunctionDeclaration {
     }
 
     #[must_use]
-    pub const fn return_type(&self) -> &Spanned<TypeName> {
+    pub const fn return_type(&self) -> &TypeExpression {
         &self.return_type
     }
 
@@ -260,11 +302,11 @@ impl FunctionDeclaration {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
     name: Spanned<VariableName>,
-    declared_type: Spanned<TypeName>,
+    declared_type: TypeExpression,
 }
 
 impl Parameter {
-    pub(crate) const fn new(name: Spanned<VariableName>, declared_type: Spanned<TypeName>) -> Self {
+    pub(crate) const fn new(name: Spanned<VariableName>, declared_type: TypeExpression) -> Self {
         Self { name, declared_type }
     }
 
@@ -274,7 +316,7 @@ impl Parameter {
     }
 
     #[must_use]
-    pub const fn declared_type(&self) -> &Spanned<TypeName> {
+    pub const fn declared_type(&self) -> &TypeExpression {
         &self.declared_type
     }
 }
@@ -296,7 +338,7 @@ pub enum ExpressionKind {
     },
     /// A call of a function or operator. The children are the arguments.
     Call {
-        function: Spanned<FunctionName>,
+        function: Spanned<CalleeName>,
     },
     /// A struct, new-type, or enum value, built by its constructor. The children are the arguments.
     Construct {
@@ -314,6 +356,28 @@ pub enum ExpressionKind {
     /// scrutinee and then the body of each arm, in the order of the arms.
     Match {
         arms: Vec<Spanned<MatchArm>>,
+    },
+    /// `(list element...)`. The children are the elements, of which there is at least one.
+    List,
+    /// `(empty Type)`, the empty collection of that type.
+    Empty {
+        collection_type: TypeExpression,
+    },
+    /// `(Option::Some value)`. The value is the only child.
+    OptionSome,
+    /// `(Option::None Type)`, the absent value of the `Option` type with that element type.
+    OptionNone {
+        element_type: TypeExpression,
+    },
+    /// `(List::map function list)`. The list is the only child.
+    Map {
+        function: Spanned<CalleeName>,
+    },
+    /// `(List::fold function initial collection)`, and likewise for a `Set` or `Map`. The children are the initial
+    /// value and the collection.
+    Fold {
+        kind: FoldKind,
+        function: Spanned<CalleeName>,
     },
 }
 

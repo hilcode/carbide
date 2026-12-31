@@ -9,6 +9,7 @@ impl Arity {
     pub const NONE: Self = Self(ChildCount::NONE);
     pub const ONE: Self = Self(ChildCount::ONE);
     pub const TWO: Self = Self(ChildCount::TWO);
+    pub const THREE: Self = Self(ChildCount::new(3));
 
     /// The arity of something that is known to have fewer than 2^32 parts.
     ///

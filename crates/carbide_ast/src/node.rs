@@ -3,7 +3,7 @@ use crate::kind::NodeKind;
 use crate::name::VariableName;
 use crate::pattern::{ConstructorKind, MatchPattern};
 use carbide_tree::ChildCount;
-use carbide_types::{Arity, Builtin, FieldIndex, FunctionName, LiteralValue, TypeId};
+use carbide_types::{Arity, Builtin, CollectionFunction, FieldIndex, FunctionName, LiteralValue, TypeId};
 
 /// What a caller says about a node. Where the node sits in the tree follows from the order in which an
 /// `AstBuilder` is given its nodes, so a spec has no position and no size.
@@ -110,6 +110,56 @@ impl NodeSpec {
         })
     }
 
+    /// A call of a built-in function on collections, which has `argument_count` children.
+    #[must_use]
+    pub const fn collection_call(function: CollectionFunction, return_type_id: TypeId, argument_count: Arity) -> Self {
+        Self {
+            type_id: return_type_id,
+            kind: NodeKind::Call(Callee::Collection(function)),
+            child_count: argument_count.child_count(),
+        }
+    }
+
+    /// The list, of the type `type_id`, of its children.
+    #[must_use]
+    pub const fn list(type_id: TypeId, element_count: Arity) -> Self {
+        Self {
+            type_id,
+            kind: NodeKind::List,
+            child_count: element_count.child_count(),
+        }
+    }
+
+    /// The empty collection of the type `type_id`.
+    #[must_use]
+    pub const fn empty(type_id: TypeId) -> Self {
+        Self {
+            type_id,
+            kind: NodeKind::Empty,
+            child_count: ChildCount::NONE,
+        }
+    }
+
+    /// `map` of `callee`, which gives a list of the type `type_id`.
+    #[must_use]
+    pub const fn map(callee: Callee, type_id: TypeId) -> Self {
+        Self {
+            type_id,
+            kind: NodeKind::Map(callee),
+            child_count: ChildCount::ONE,
+        }
+    }
+
+    /// `fold` of `callee`, whose accumulated value has the type `type_id`.
+    #[must_use]
+    pub const fn fold(callee: Callee, type_id: TypeId) -> Self {
+        Self {
+            type_id,
+            kind: NodeKind::Fold(callee),
+            child_count: ChildCount::TWO,
+        }
+    }
+
     /// The node, and how many children it has.
     #[must_use]
     pub(crate) fn into_parts(self) -> (AstNode, ChildCount) {
@@ -158,6 +208,7 @@ impl AstNode {
 mod tests {
     use super::*;
     use crate::pattern::{MatchPatternBuilder, MatchPatternSpec};
+    use carbide_types::CollectionFunction;
 
     #[test]
     fn test_variable_spec_is_a_leaf_of_the_given_type() {
@@ -208,5 +259,23 @@ mod tests {
             spec.kind,
             NodeKind::Call(Callee::Function(FunctionName::new("area").unwrap()))
         );
+    }
+
+    #[test]
+    fn test_collection_specs_have_a_child_for_each_operand() {
+        let call: NodeSpec = NodeSpec::collection_call(CollectionFunction::MapInsert, TypeId::F64, Arity::of(3));
+        assert_eq!(call.child_count(), ChildCount::new(3));
+        assert_eq!(
+            call.kind,
+            NodeKind::Call(Callee::Collection(CollectionFunction::MapInsert))
+        );
+        assert_eq!(
+            NodeSpec::list(TypeId::F64, Arity::of(4)).child_count(),
+            ChildCount::new(4)
+        );
+        assert_eq!(NodeSpec::empty(TypeId::F64).child_count(), ChildCount::NONE);
+        let not: Callee = Callee::Builtin(Builtin::Not);
+        assert_eq!(NodeSpec::map(not.clone(), TypeId::F64).child_count(), ChildCount::ONE);
+        assert_eq!(NodeSpec::fold(not, TypeId::F64).child_count(), ChildCount::TWO);
     }
 }

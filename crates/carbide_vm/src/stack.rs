@@ -61,6 +61,10 @@ impl OperandStack {
         *slot.select_mut(&mut self.values, base) = value;
     }
 
+    pub(crate) fn local_mut(&mut self, base: FrameBase, slot: LocalSlot) -> &mut Value {
+        slot.select_mut(&mut self.values, base)
+    }
+
     pub(crate) fn top(&self) -> &Value {
         self.values.last().expect("the operand stack is not empty")
     }

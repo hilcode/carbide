@@ -21,8 +21,9 @@ mod tree;
 pub use error::{ExpectedForm, FormDescription, FormUsage, ParseError, ParseErrorKind};
 pub use span::Spanned;
 pub use syntax::{
-    ConstructorName, Definition, DefinitionTree, EnumDeclaration, Expression, ExpressionKind, ExpressionNode,
-    FieldDeclaration, FunctionDeclaration, LetBinding, MatchArm, NewTypeDeclaration, Parameter, Pattern, PatternKind,
-    PatternNode, QualifiedVariant, StructDeclaration, VariantDeclaration,
+    CalleeName, ConstructorName, Definition, DefinitionTree, EnumDeclaration, Expression, ExpressionKind,
+    ExpressionNode, FieldDeclaration, FunctionDeclaration, LetBinding, MatchArm, NewTypeDeclaration, Parameter,
+    Pattern, PatternKind, PatternNode, QualifiedVariant, StructDeclaration, TypeExpression, TypeExpressionNode,
+    VariantDeclaration,
 };
 pub use tree::{SpannedNode, SpannedTree};

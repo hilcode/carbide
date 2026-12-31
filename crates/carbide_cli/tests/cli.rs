@@ -371,3 +371,194 @@ fn test_the_exit_code_holds_when_standard_error_cannot_be_written() {
         assert_eq!(output.status.code(), Some(exit_code), "{arguments:?}");
     }
 }
+
+#[test]
+fn test_run_prints_each_kind_of_collection_and_option() {
+    for (number, (return_type, body, printed)) in [
+        ("(List Int32)", "(list 1i32 2i32)", "(list 1i32 2i32)"),
+        ("(List Int32)", "(empty (List Int32))", "(empty (List Int32))"),
+        ("(Set Char)", "(empty (Set Char))", "(empty (Set Char))"),
+        (
+            "(Set Char)",
+            "(Set::insert (Set::insert (empty (Set Char)) 'b') 'a')",
+            "(Set::insert (Set::insert (empty (Set Char)) 'a') 'b')",
+        ),
+        (
+            "(Map Int32 (List Bool))",
+            "(Map::insert (Map::insert (empty (Map Int32 (List Bool))) 2i32 (list true)) 1i32 (empty (List Bool)))",
+            "(Map::insert (Map::insert (empty (Map Int32 (List Bool))) 1i32 (empty (List Bool))) 2i32 (list true))",
+        ),
+        ("(Option Int32)", "(Option::Some 1i32)", "(Option::Some 1i32)"),
+        (
+            "(Option (Option (Set Char)))",
+            "(Option::Some (Option::None (Set Char)))",
+            "(Option::Some (Option::None (Set Char)))",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let test_name: String = format!("collection_{number}");
+        Carbide::assert_run(&test_name, &format!("(function main () {return_type} {body})"), printed);
+        // What is printed is an expression for the same value.
+        Carbide::assert_run(
+            &format!("{test_name}_again"),
+            &format!("(function main () {return_type} {printed})"),
+            printed,
+        );
+    }
+}
+
+#[test]
+fn test_run_uses_a_list() {
+    Carbide::assert_run(
+        "sum_of_squares",
+        "(function square ((x Float64)) Float64 (* x x))
+         (function sum-of-squares ((xs (List Float64))) Float64 (List::fold + 0.0f64 (List::map square xs)))
+         (function main () Float64 (sum-of-squares (list 1.0f64 2.0f64 3.0f64)))",
+        "14.0f64",
+    );
+    Carbide::assert_run(
+        "list_functions",
+        "(function negate ((x Int32)) Int32 (- 0i32 x))
+         (struct Summary (size Word64) (first (Option Int32)) (last (Option Int32)) (second (Option Int32))
+                         (beyond (Option Int32)) (all (List Int32)) (none (List Int32)))
+         (function main () Summary
+           (let ((xs (List::concat (List::prepend (List::append (list 2i32) 3i32) 1i32) (list 4i32))))
+             (Summary (List::size xs) (List::first xs) (List::last xs) (List::get xs 1u64) (List::get xs 4u64)
+                      xs (List::map negate (empty (List Int32))))))",
+        "(Summary 4u64 (Option::Some 1i32) (Option::Some 4i32) (Option::Some 2i32) (Option::None Int32) \
+         (list 1i32 2i32 3i32 4i32) (empty (List Int32)))",
+    );
+}
+
+#[test]
+fn test_run_uses_a_map() {
+    Carbide::assert_run(
+        "map_lookup",
+        "(function price ((prices (Map String Word64)) (name String)) Word64
+           (match (Map::get prices name)
+             ((Option::Some found) found)
+             ((Option::None) 0u64)))
+         (function add-entry ((sum Word64) (name String) (value Word64)) Word64 (+ sum value))
+         (function main () (List Word64)
+           (let ((empty-prices (empty (Map String Word64))))
+             (let ((prices (Map::insert (Map::insert (Map::insert empty-prices \"pear\" 3u64) \"apple\" 2u64) \"fig\" 9u64)))
+               (let ((fewer (Map::remove prices \"fig\")))
+                 (list (Map::size prices) (Map::size fewer) (price prices \"fig\") (price fewer \"fig\")
+                       (Map::fold add-entry 0u64 prices) (Map::size empty-prices))))))",
+        "(list 3u64 2u64 9u64 0u64 14u64 0u64)",
+    );
+}
+
+#[test]
+fn test_run_folds_a_map_and_a_set_in_the_order_of_their_keys() {
+    Carbide::assert_run(
+        "key_order",
+        "(function keys ((found (List Float64)) (key Float64) (value Bool)) (List Float64) (List::append found key))
+         (function main () (List (List Float64))
+           (let ((entries (Map::insert (Map::insert (Map::insert (empty (Map Float64 Bool)) 2.0f64 true) -1.5f64 false) 0.0f64 true))
+                 (numbers (Set::insert (Set::insert (Set::insert (empty (Set Float64)) 2.0f64) -1.5f64) 2.0f64)))
+             (list (Map::fold keys (empty (List Float64)) entries)
+                   (Set::fold List::append (empty (List Float64)) numbers))))",
+        "(list (list -1.5f64 0.0f64 2.0f64) (list -1.5f64 2.0f64))",
+    );
+}
+
+#[test]
+fn test_run_applies_built_in_functions_with_map_and_fold() {
+    Carbide::assert_run(
+        "built_in_functions_applied",
+        "(struct Results (sizes (List Word64)) (heads (List (Option Char))) (all Bool) (any Bool) (chars (Set Char)))
+         (function main () Results
+           (let ((lists (list (list 'b' 'a') (empty (List Char)))))
+             (Results
+               (List::map List::size lists)
+               (List::map List::first lists)
+               (List::fold and true (list true false))
+               (List::fold or false (list false true))
+               (List::fold Set::insert (empty (Set Char)) (List::fold List::concat (empty (List Char)) lists)))))",
+        "(Results (list 2u64 0u64) (list (Option::Some 'b') (Option::None Char)) false true \
+         (Set::insert (Set::insert (empty (Set Char)) 'a') 'b'))",
+    );
+}
+
+#[test]
+fn test_run_nests_loops_inside_other_expressions() {
+    Carbide::assert_run(
+        "nested_loops",
+        "(function double ((x Int32)) Int32 (* x 2i32))
+         (function doubled-sum ((sum Int32) (xs (List Int32))) Int32
+           (+ sum (List::fold + 0i32 (List::map double xs))))
+         (function main () (List Int32)
+           (let ((xss (list (list 1i32 2i32) (list 3i32))))
+             (list (List::fold doubled-sum 0i32 xss)
+                   (List::fold doubled-sum (List::fold doubled-sum 1i32 xss) xss)
+                   (match (List::first xss)
+                     ((Option::Some xs) (List::fold + 100i32 (List::map double xs)))
+                     ((Option::None) 0i32)))))",
+        "(list 12i32 25i32 106i32)",
+    );
+}
+
+#[test]
+fn test_run_reports_an_error_from_inside_a_loop() {
+    let source: &str = "(function halve ((x Int32)) Int32 (/ x 0i32))
+         (function main () (List Int32) (List::map halve (list 1i32)))";
+    let outcome: Outcome = Carbide::outcome_on("run", "error_in_map", source);
+    assert_eq!(outcome.exit_code, 1, "{outcome:?}");
+    assert!(outcome.stderr.contains("Division by zero"), "{outcome:?}");
+
+    let source: &str = "(function main () Int32 (List::fold / 1i32 (list 0i32)))";
+    let outcome: Outcome = Carbide::outcome_on("run", "error_in_fold", source);
+    assert_eq!(outcome.exit_code, 1, "{outcome:?}");
+    assert!(outcome.stderr.contains("1:25"), "{outcome:?}");
+}
+
+#[test]
+fn test_run_reports_a_value_that_grows_too_large() {
+    // Each function joins the list of the one before to itself, which doubles its length.
+    let doublings: String = (1..=25)
+        .map(|level: u32| {
+            let below: u32 = level - 1;
+            format!("(function f{level} () (List Int32) (let ((x (f{below}))) (List::concat x x)))\n")
+        })
+        .collect();
+    // The first fails in `f25`, and the second in the `fold` of `main`.
+    for (number, (body, location)) in [
+        ("(List::size (f25))", ":26:48:"),
+        ("(List::size (List::fold List::concat (f24) (list (f23))))", ":27:38:"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source: String =
+            format!("(function f0 () (List Int32) (list 1i32))\n{doublings}(function main () Word64 {body})");
+        let outcome: Outcome = Carbide::outcome_on("run", &format!("value_too_large_{number}"), &source);
+        assert_eq!(outcome.exit_code, 1, "{outcome:?}");
+        assert!(outcome.stderr.contains(location), "{outcome:?}");
+        assert!(
+            outcome.stderr.contains("A value would hold more than 16777216 values"),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn test_run_handles_collections_that_nest_deeply() {
+    // Each struct holds a list of the one before, and each function wraps what the one before gives.
+    let definitions: String = (1..2_000)
+        .map(|level: u32| {
+            let below: u32 = level - 1;
+            format!(
+                "(struct S{level} (next (Set (List S{below}))))
+                 (function f{level} () S{level} (S{level} (Set::insert (empty (Set (List S{below}))) (list (f{below})))))"
+            )
+        })
+        .collect();
+    let source: String = format!(
+        "(struct S0) (function f0 () S0 (S0)) {definitions}
+         (function main () Word64 (Set::size (Set::insert (Set::insert (empty (Set S1999)) (f1999)) (f1999))))"
+    );
+    Carbide::assert_run("deep_collections", &source, "1u64");
+}

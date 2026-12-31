@@ -23,4 +23,13 @@ pub enum NodeKind {
     /// Holds one pattern for each arm. Children: the scrutinee, then the body of each arm, in the order of the
     /// patterns.
     Match(Vec<MatchPattern>),
+    /// A list of one or more elements. Children: the elements, in order.
+    List,
+    /// The empty `List`, `Map`, or `Set` of the node's type.
+    Empty,
+    /// The list of what the callee makes of each element. Children: the list.
+    Map(Callee),
+    /// What the callee makes of the accumulated value and each element of a `List` or `Set`, or each key and value of
+    /// a `Map`. Children: the initial value, then the collection.
+    Fold(Callee),
 }

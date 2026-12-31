@@ -139,12 +139,12 @@ mod tests {
         let module: Module = Checker::accept(
             "(new-type Id Word64) (struct User (id Id)) (enum Role (Admin) (Guest String))
              (function second ((user User)) Id user.id)
-             (function first ((user User)) Id (second user))",
+             (function another ((user User)) Id (second user))",
         );
         let type_names: Vec<TypeName> = module
             .defined_type_ids()
             .iter()
-            .map(|&type_id: &TypeId| module.type_kind(type_id).name())
+            .map(|&type_id: &TypeId| module.type_kind(type_id).name().expect("a defined type has a name"))
             .collect();
         assert_eq!(
             type_names,
@@ -155,7 +155,7 @@ mod tests {
             .iter()
             .map(|function: &FunctionDefinition| function.name().to_string())
             .collect();
-        assert_eq!(function_names, ["second", "first"]);
+        assert_eq!(function_names, ["second", "another"]);
         let second: &FunctionDefinition = &module.functions()[0];
         let user_type_id: TypeId = module.defined_type_ids()[1];
         let parameter_types: Vec<TypeId> = second

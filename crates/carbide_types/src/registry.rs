@@ -1,3 +1,4 @@
+use crate::collection::TypeConstructor;
 use crate::error::TypeError;
 use crate::kind::{EnumDef, NewTypeDef, PrimitiveType, StructDef, TypeKind};
 use crate::name::TypeName;
@@ -10,6 +11,8 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 struct RegistryState {
     types: TypeTable,
     named_types: HashMap<TypeName, TypeId>,
+    /// The types that the built-in type constructors have made so far, so that each is made only once.
+    interned_types: HashMap<TypeKind, TypeId>,
 }
 
 impl RegistryState {
@@ -18,6 +21,7 @@ impl RegistryState {
         let mut state: Self = Self {
             types: TypeTable::default(),
             named_types: HashMap::new(),
+            interned_types: HashMap::new(),
         };
         // In the order of `ALL`, which gives each primitive type the `TypeId` of its constant.
         for primitive_type in PrimitiveType::ALL {
@@ -30,6 +34,9 @@ impl RegistryState {
     }
 
     fn require_free_name(&self, type_name: &TypeName) -> Result<(), TypeError> {
+        if let Some(type_constructor) = TypeConstructor::from_name(type_name) {
+            return Err(TypeError::BuiltinTypeName(type_constructor));
+        }
         if self.named_types.contains_key(type_name) {
             return Err(TypeError::TypeNameAlreadyRegistered(type_name.clone()));
         }
@@ -45,6 +52,16 @@ impl RegistryState {
         let assigned_type_id: TypeId = self.types.push(type_kind);
         self.named_types.insert(type_name, assigned_type_id);
         Ok(assigned_type_id)
+    }
+
+    /// The `TypeId` of `type_kind`, which a type constructor makes. It is assigned here unless it has one already.
+    fn intern(&mut self, type_kind: TypeKind) -> TypeId {
+        if let Some(&existing_type_id) = self.interned_types.get(&type_kind) {
+            return existing_type_id;
+        }
+        let assigned_type_id: TypeId = self.types.push(type_kind.clone());
+        self.interned_types.insert(type_kind, assigned_type_id);
+        assigned_type_id
     }
 }
 
@@ -99,6 +116,34 @@ impl TypeRegistry {
             .insert_named_type(enum_name, TypeKind::Enum(enum_definition))
     }
 
+    /// The type `(List element)`.
+    pub fn list_of(&self, element_type_id: TypeId) -> TypeId {
+        self.get_or_register(TypeKind::List(element_type_id))
+    }
+
+    /// The type `(Map key value)`.
+    pub fn map_of(&self, key_type_id: TypeId, value_type_id: TypeId) -> TypeId {
+        self.get_or_register(TypeKind::Map(key_type_id, value_type_id))
+    }
+
+    /// The type `(Set element)`.
+    pub fn set_of(&self, element_type_id: TypeId) -> TypeId {
+        self.get_or_register(TypeKind::Set(element_type_id))
+    }
+
+    /// The type `(Option element)`.
+    pub fn option_of(&self, element_type_id: TypeId) -> TypeId {
+        self.get_or_register(TypeKind::Option(element_type_id))
+    }
+
+    /// Most types that are asked for exist already, which the read lock is enough to find. Another thread may register
+    /// the type before the write lock is taken, so `intern` looks again.
+    fn get_or_register(&self, type_kind: TypeKind) -> TypeId {
+        // A statement of its own, so that the read lock is released before the write lock is taken.
+        let existing: Option<TypeId> = self.read().interned_types.get(&type_kind).copied();
+        existing.unwrap_or_else(|| self.write().intern(type_kind))
+    }
+
     /// Tells whether a type could be registered under `name`, before there is a definition to register.
     ///
     /// # Errors
@@ -132,6 +177,7 @@ mod tests {
     use crate::name::{EnumName, FieldName, NewTypeName, StructName, VariantName};
     use std::sync::Arc;
     use std::sync::Barrier;
+    use std::thread::scope;
     use std::thread::spawn;
     use std::thread::JoinHandle;
 
@@ -325,5 +371,60 @@ mod tests {
             *registry.get_kind(TypeId::BOOL),
             TypeKind::Primitive(PrimitiveType::Bool)
         );
+    }
+
+    #[test]
+    fn test_each_built_in_type_is_made_once() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let list: TypeId = registry.list_of(TypeId::I32);
+        let set: TypeId = registry.set_of(TypeId::I32);
+        let option: TypeId = registry.option_of(TypeId::I32);
+        let map: TypeId = registry.map_of(TypeId::I32, TypeId::BOOL);
+        assert_eq!(registry.list_of(TypeId::I32), list);
+        assert_eq!(registry.set_of(TypeId::I32), set);
+        assert_eq!(registry.option_of(TypeId::I32), option);
+        assert_eq!(registry.map_of(TypeId::I32, TypeId::BOOL), map);
+        assert_ne!(registry.map_of(TypeId::BOOL, TypeId::I32), map);
+        assert_ne!(list, set);
+        assert_ne!(set, option);
+        assert_eq!(*registry.get_kind(map), TypeKind::Map(TypeId::I32, TypeId::BOOL));
+    }
+
+    #[test]
+    fn test_interning_checks_again_under_the_write_lock() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        let first: TypeId = registry.write().intern(TypeKind::List(TypeId::I32));
+        assert_eq!(registry.write().intern(TypeKind::List(TypeId::I32)), first);
+    }
+
+    #[test]
+    fn test_concurrent_interning_of_one_type_yields_one_type_id() {
+        const THREAD_COUNT: usize = 16;
+        let registry: TypeRegistry = TypeRegistry::new();
+        let barrier: Barrier = Barrier::new(THREAD_COUNT);
+        let type_ids: Vec<TypeId> = scope(|scope| {
+            let threads: Vec<_> = (0..THREAD_COUNT)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        registry.list_of(TypeId::F64)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        assert!(type_ids.iter().all(|&type_id: &TypeId| type_id == type_ids[0]));
+    }
+
+    #[test]
+    fn test_the_names_of_type_constructors_cannot_be_registered() {
+        let registry: TypeRegistry = TypeRegistry::new();
+        for type_constructor in TypeConstructor::all() {
+            let name: TypeName = TypeName::new(type_constructor.to_string()).unwrap();
+            assert_eq!(
+                registry.require_free_name(&name),
+                Err(TypeError::BuiltinTypeName(type_constructor))
+            );
+        }
     }
 }

@@ -2,8 +2,8 @@ use crate::constructor::Constructor;
 use crate::error::{CheckError, CheckErrorKind};
 use crate::lookup::TypeLookup;
 use carbide_ast::{MatchPattern, MatchPatternBuilder, MatchPatternSpec, VariableName};
-use carbide_parser::{Pattern, PatternKind, PatternNode};
-use carbide_types::{Arity, PartList, Span, TypeId, VacantPart};
+use carbide_parser::{ConstructorName, Pattern, PatternKind, PatternNode};
+use carbide_types::{Arity, OptionVariant, PartList, Span, TypeId, TypeKind, VacantPart};
 
 /// Work that remains when checking a pattern.
 enum Task<'tree> {
@@ -78,7 +78,8 @@ impl<'context, IsDefined: Fn(&VariableName) -> bool> PatternChecker<'context, Is
                 pending.push(Task::Emit(MatchPatternSpec::binding(name.clone(), matched_type_id)));
             }
             PatternKind::Constructor { constructor } => {
-                let resolved: Constructor = Constructor::resolve(self.lookup, constructor.item())
+                let resolved: Constructor = self
+                    .resolve(constructor.item(), matched_type_id)
                     .map_err(|kind: CheckErrorKind| kind.at(constructor.span()))?;
                 self.lookup.expect_type(resolved.type_id(), matched_type_id, span)?;
                 let parts: Vec<PatternNode<'tree>> = node.children().collect();
@@ -107,6 +108,21 @@ impl<'context, IsDefined: Fn(&VariableName) -> bool> PatternChecker<'context, Is
             }
         }
         Ok(())
+    }
+
+    /// The constructor that `name` stands for in a pattern that matches values of the type `matched_type_id`. Which
+    /// `Option` type a variant of `Option` belongs to is only known from that type.
+    fn resolve(&self, name: &ConstructorName, matched_type_id: TypeId) -> Result<Constructor, CheckErrorKind> {
+        let Some(variant): Option<OptionVariant> = name.option_variant() else {
+            return Constructor::resolve(self.lookup, name);
+        };
+        let TypeKind::Option(element_type_id) = *self.lookup.kind_of(matched_type_id) else {
+            return Err(CheckErrorKind::NotAnOption {
+                constructor: name.clone(),
+                found: self.lookup.spell(matched_type_id),
+            });
+        };
+        Ok(Constructor::option(matched_type_id, element_type_id, variant))
     }
 
     fn bind(&mut self, name: &VariableName, type_id: TypeId, span: Span) -> Result<(), CheckError> {

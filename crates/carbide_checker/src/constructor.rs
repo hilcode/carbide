@@ -3,7 +3,8 @@ use crate::lookup::TypeLookup;
 use carbide_ast::ConstructorKind;
 use carbide_parser::{ConstructorName, QualifiedVariant};
 use carbide_types::{
-    Arity, EnumDef, FieldDef, NewTypeDef, StructDef, TypeId, TypeKind, TypeName, VariantDef, VariantIndex,
+    Arity, EnumDef, EnumName, FieldDef, NewTypeDef, OptionVariant, StructDef, TypeConstructor, TypeId, TypeKind,
+    TypeName, VariantDef, VariantIndex, VariantName,
 };
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::Arc;
@@ -26,10 +27,30 @@ impl Constructor {
         }
     }
 
-    /// Every way to build a value of `type_id`, in declaration order. There are none for primitive types.
+    /// The constructor of `variant` of the `Option` type `type_id`, whose element type is `element_type_id`.
+    pub(crate) fn option(type_id: TypeId, element_type_id: TypeId, variant: OptionVariant) -> Self {
+        let enum_name: EnumName = EnumName::new(TypeConstructor::Option.to_string()).expect("`Option` is an enum name");
+        let variant_name: VariantName =
+            VariantName::new(variant.to_string()).expect("the variants of `Option` have variant names");
+        Self {
+            type_id,
+            name: ConstructorName::Variant(QualifiedVariant::new(enum_name, variant_name)),
+            kind: ConstructorKind::Variant(variant.index()),
+            part_type_ids: match variant {
+                OptionVariant::None => Vec::new(),
+                OptionVariant::Some => vec![element_type_id],
+            },
+        }
+    }
+
+    /// Every way to build a value of `type_id`, in declaration order. There are none for primitive types and
+    /// collections.
     pub(crate) fn all_of_type(lookup: TypeLookup<'_>, type_id: TypeId) -> Vec<Self> {
         match &*lookup.kind_of(type_id) {
-            TypeKind::Primitive(_) => Vec::new(),
+            TypeKind::Primitive(_) | TypeKind::List(_) | TypeKind::Map(..) | TypeKind::Set(_) => Vec::new(),
+            &TypeKind::Option(element_type_id) => OptionVariant::all()
+                .map(|variant: OptionVariant| Self::option(type_id, element_type_id, variant))
+                .collect(),
             TypeKind::NewType(definition) => vec![Self::new_type(type_id, definition)],
             TypeKind::Struct(definition) => vec![Self::structure(type_id, definition)],
             TypeKind::Enum(definition) => definition
@@ -100,7 +121,10 @@ impl Constructor {
             .find(type_name)
             .ok_or_else(|| CheckErrorKind::UnknownConstructor(type_name.clone()))?;
         match &*lookup.kind_of(type_id) {
-            TypeKind::Primitive(_) => Err(CheckErrorKind::NotConstructible(type_name.clone())),
+            // The types that a type constructor makes have no name, so only primitive types get here.
+            TypeKind::Primitive(_) | TypeKind::List(_) | TypeKind::Map(..) | TypeKind::Set(_) | TypeKind::Option(_) => {
+                Err(CheckErrorKind::NotConstructible(type_name.clone()))
+            }
             TypeKind::NewType(definition) => Ok(Self::new_type(type_id, definition)),
             TypeKind::Struct(definition) => Ok(Self::structure(type_id, definition)),
             TypeKind::Enum(definition) => {
@@ -113,6 +137,19 @@ impl Constructor {
 
     fn resolve_variant(lookup: TypeLookup<'_>, variant: &QualifiedVariant) -> Result<Self, CheckErrorKind> {
         let enum_name: TypeName = TypeName::from(variant.enum_name());
+        // `Option::Some` and `Option::None` never get here, so any variant of `Option` that does is unknown.
+        match TypeConstructor::from_name(&enum_name) {
+            Some(TypeConstructor::Option) => {
+                return Err(CheckErrorKind::UnknownVariant {
+                    enum_name: variant.enum_name().clone(),
+                    variant_name: variant.variant_name().clone(),
+                });
+            }
+            Some(TypeConstructor::List | TypeConstructor::Map | TypeConstructor::Set) => {
+                return Err(CheckErrorKind::NotAnEnum(enum_name));
+            }
+            None => {}
+        }
         let type_id: TypeId = lookup
             .find(&enum_name)
             .ok_or_else(|| CheckErrorKind::UnknownType(enum_name.clone()))?;

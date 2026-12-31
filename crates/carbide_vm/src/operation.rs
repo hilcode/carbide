@@ -86,11 +86,15 @@ pub enum BinaryOperation {
     Order(Comparison),
     Equal,
     NotEqual,
+    /// `and` of two arguments that have been evaluated, for `map` and `fold`. A call of `and` is a branch instead,
+    /// because it does not always need its second argument.
+    And,
+    /// Like `And`, for `or`.
+    Or,
     Xor,
 }
 
-/// A built-in function as an instruction applies it. `and` and `or` are not among them: they are branches, because
-/// they do not always need their second argument.
+/// A built-in function as an instruction applies it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinOperation {
     Unary(UnaryOperation),
@@ -99,7 +103,7 @@ pub enum BuiltinOperation {
 
 impl BuiltinOperation {
     /// The operation that applies `builtin` to arguments of the type `operand_type`, or `None` if `builtin` does not
-    /// take that type or is not applied by an instruction.
+    /// take that type.
     #[must_use]
     pub fn of(builtin: Builtin, operand_type: PrimitiveType) -> Option<Self> {
         if !OperandRule::of(builtin).accepts(operand_type) {
@@ -122,7 +126,8 @@ impl BuiltinOperation {
             Builtin::NotEqual => Some(Self::Binary(BinaryOperation::NotEqual)),
             Builtin::Xor => Some(Self::Binary(BinaryOperation::Xor)),
             Builtin::Not => Some(Self::Unary(UnaryOperation::Not)),
-            Builtin::And | Builtin::Or => None,
+            Builtin::And => Some(Self::Binary(BinaryOperation::And)),
+            Builtin::Or => Some(Self::Binary(BinaryOperation::Or)),
         }
     }
 
@@ -144,7 +149,12 @@ impl BuiltinOperation {
             Self::Binary(BinaryOperation::Arithmetic(_, number_type)) => !matches!(number_type, NumberType::Float(_)),
             Self::Unary(UnaryOperation::Not)
             | Self::Binary(
-                BinaryOperation::Order(_) | BinaryOperation::Equal | BinaryOperation::NotEqual | BinaryOperation::Xor,
+                BinaryOperation::Order(_)
+                | BinaryOperation::Equal
+                | BinaryOperation::NotEqual
+                | BinaryOperation::And
+                | BinaryOperation::Or
+                | BinaryOperation::Xor,
             ) => false,
         }
     }
@@ -191,15 +201,13 @@ mod tests {
 
     #[test]
     fn test_there_is_no_operation_for_a_type_that_the_function_does_not_take() {
-        let refused: [(Builtin, PrimitiveType); 8] = [
+        let refused: [(Builtin, PrimitiveType); 6] = [
             (Builtin::Add, PrimitiveType::Bool),
             (Builtin::SquareRoot, PrimitiveType::I32),
             (Builtin::SquareRoot, PrimitiveType::Char),
             (Builtin::LessThan, PrimitiveType::String),
             (Builtin::Not, PrimitiveType::I32),
             (Builtin::Xor, PrimitiveType::Void),
-            (Builtin::And, PrimitiveType::Bool),
-            (Builtin::Or, PrimitiveType::Bool),
         ];
         for (builtin, operand_type) in refused {
             assert_eq!(
@@ -211,13 +219,11 @@ mod tests {
     }
 
     #[test]
-    fn test_every_accepted_call_but_and_and_or_has_an_operation_of_the_same_arity() {
+    fn test_every_accepted_call_has_an_operation_of_the_same_arity() {
         for builtin in Builtin::all() {
             for operand_type in PrimitiveType::all() {
                 let operation: Option<BuiltinOperation> = BuiltinOperation::of(builtin, operand_type);
-                let is_branch: bool = matches!(builtin, Builtin::And | Builtin::Or);
-                let expected: Option<Arity> =
-                    (!is_branch && OperandRule::of(builtin).accepts(operand_type)).then(|| builtin.arity());
+                let expected: Option<Arity> = OperandRule::of(builtin).accepts(operand_type).then(|| builtin.arity());
                 assert_eq!(
                     operation.map(BuiltinOperation::arity),
                     expected,

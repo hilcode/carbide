@@ -1,4 +1,5 @@
 use crate::builtin_signature::BuiltinSignature;
+use crate::collection_signature::CollectionSignature;
 use crate::constructor::Constructor;
 use crate::coverage::{CoverageFlaw, MatchCoverage};
 use crate::error::{ArgumentRecipient, CheckError, CheckErrorKind};
@@ -6,13 +7,17 @@ use crate::lookup::TypeLookup;
 use crate::pattern::{CheckedPattern, PatternChecker};
 use crate::signature::SignatureTable;
 use carbide_ast::{
-    AstBuffer, AstBuilder, AstError, Callee, FunctionDefinition, FunctionSignature, MatchPattern, NodeSpec,
-    ParameterDefinition, TreeError, VariableName,
+    AstBuffer, AstBuilder, AstError, Callee, ConstructorKind, FunctionDefinition, FunctionSignature, MatchPattern,
+    NodeSpec, ParameterDefinition, TreeError, VariableName,
 };
 use carbide_parser::{
-    ConstructorName, ExpressionKind, ExpressionNode, FunctionDeclaration, LetBinding, MatchArm, Spanned,
+    CalleeName, ConstructorName, ExpressionKind, ExpressionNode, FunctionDeclaration, LetBinding, MatchArm, Spanned,
+    TypeExpression,
 };
-use carbide_types::{Arity, Builtin, FieldDef, FieldIndex, FieldName, FunctionName, Span, TypeId, TypeKind};
+use carbide_types::{
+    Arity, Builtin, CollectionFunction, FieldDef, FieldIndex, FieldName, FoldKind, FunctionName, OptionVariant, Span,
+    SpecialForm, TypeId, TypeKind,
+};
 use std::collections::{HashMap, HashSet};
 use std::mem::take;
 use std::sync::Arc;
@@ -37,11 +42,24 @@ enum PendingExpression<'tree, 'context> {
     FieldAccess(&'tree Spanned<FieldName>),
     /// A call of a function of the program.
     Call {
-        function: &'tree FunctionName,
+        function: FunctionName,
         signature: &'context FunctionSignature,
     },
     Construct(Constructor),
     Operation(Builtin),
+    /// A call of a built-in function on collections.
+    Collection(CollectionFunction),
+    List,
+    OptionSome,
+    Map {
+        function: AppliedFunction<'context>,
+        function_span: Span,
+    },
+    Fold {
+        kind: FoldKind,
+        function: AppliedFunction<'context>,
+        function_span: Span,
+    },
     Let(&'tree [Spanned<LetBinding>]),
     If,
     Match {
@@ -51,6 +69,45 @@ enum PendingExpression<'tree, 'context> {
         /// The variables of the arm whose body is being checked.
         bound_names: Vec<VariableName>,
     },
+}
+
+/// A function that is named where it is called, or where it is given to `map` or `fold`.
+enum AppliedFunction<'context> {
+    /// A function of the program.
+    Defined {
+        name: FunctionName,
+        signature: &'context FunctionSignature,
+    },
+    Builtin(Builtin),
+    Collection(CollectionFunction),
+}
+
+impl AppliedFunction<'_> {
+    fn callee(&self) -> Callee {
+        match self {
+            Self::Defined { name, .. } => Callee::Function(name.clone()),
+            Self::Builtin(builtin) => Callee::Builtin(*builtin),
+            Self::Collection(function) => Callee::Collection(*function),
+        }
+    }
+
+    /// How many arguments the function takes.
+    fn parameter_count(&self) -> Arity {
+        match self {
+            Self::Defined { signature, .. } => Arity::of(signature.parameters().len()),
+            Self::Builtin(builtin) => builtin.arity(),
+            Self::Collection(function) => function.arity(),
+        }
+    }
+
+    /// Fails if the function takes another number of arguments than `argument_count`, whatever their types.
+    fn require_argument_count(&self, argument_count: Arity) -> Result<(), CheckErrorKind> {
+        CheckErrorKind::require_argument_count(
+            || ArgumentRecipient::Call(self.callee()),
+            self.parameter_count(),
+            argument_count,
+        )
+    }
 }
 
 /// What checking the outermost part of an expression leads to.
@@ -174,6 +231,23 @@ impl<'context> BodyChecker<'context> {
                 PendingExpression::Let(bindings)
             }
             ExpressionKind::If => PendingExpression::If,
+            ExpressionKind::List => PendingExpression::List,
+            ExpressionKind::OptionSome => PendingExpression::OptionSome,
+            ExpressionKind::Empty { collection_type } => {
+                return self.check_empty(collection_type, span).map(Entered::Leaf);
+            }
+            ExpressionKind::OptionNone { element_type } => {
+                return self.check_option_none(element_type, span).map(Entered::Leaf);
+            }
+            ExpressionKind::Map { function } => PendingExpression::Map {
+                function: self.resolve_applied(function)?,
+                function_span: function.span(),
+            },
+            ExpressionKind::Fold { kind, function } => PendingExpression::Fold {
+                kind: *kind,
+                function: self.resolve_applied(function)?,
+                function_span: function.span(),
+            },
             ExpressionKind::Match { arms } => {
                 if arms.is_empty() {
                     return Err(CheckErrorKind::NoMatchArms.at(span));
@@ -201,46 +275,73 @@ impl<'context> BodyChecker<'context> {
         Ok(type_id)
     }
 
-    /// A function of the program, or else a built-in function.
+    /// `(empty Type)`
+    fn check_empty(&mut self, collection_type: &TypeExpression, span: Span) -> Result<TypeId, CheckError> {
+        let type_id: TypeId = self.lookup.resolve(collection_type)?;
+        match *self.lookup.kind_of(type_id) {
+            TypeKind::List(_) | TypeKind::Map(..) | TypeKind::Set(_) => {
+                self.push(NodeSpec::empty(type_id), span);
+                Ok(type_id)
+            }
+            _ => Err(CheckErrorKind::NotACollectionType(self.lookup.spell(type_id)).at(collection_type.root().span())),
+        }
+    }
+
+    /// `(Option::None Type)`
+    fn check_option_none(&mut self, element_type: &TypeExpression, span: Span) -> Result<TypeId, CheckError> {
+        let type_id: TypeId = self.lookup.option_of(self.lookup.resolve(element_type)?);
+        let constructor_kind: ConstructorKind = ConstructorKind::Variant(OptionVariant::None.index());
+        self.push(NodeSpec::construct(constructor_kind, type_id, Arity::NONE), span);
+        Ok(type_id)
+    }
+
+    /// The function that `name` stands for: one of the program, or else a built-in one.
+    fn resolve_function(&self, callee: &CalleeName) -> Result<AppliedFunction<'context>, CheckErrorKind> {
+        let name: &FunctionName = match callee {
+            CalleeName::Unqualified(name) => name,
+            CalleeName::Collection(function) => return Ok(AppliedFunction::Collection(*function)),
+        };
+        let signature_table: &'context SignatureTable = self.signature_table;
+        if let Some(signature) = signature_table.get(name) {
+            Ok(AppliedFunction::Defined {
+                name: name.clone(),
+                signature,
+            })
+        } else if let Some(builtin) = Builtin::from_name(name) {
+            Ok(AppliedFunction::Builtin(builtin))
+        } else if SpecialForm::from_name(name).is_some() {
+            Err(CheckErrorKind::NotApplicable(name.clone()))
+        } else if name == self.function_name {
+            Err(CheckErrorKind::Recursion(name.clone()))
+        } else {
+            Err(CheckErrorKind::UnknownFunction(name.clone()))
+        }
+    }
+
+    fn resolve_applied(&self, name: &Spanned<CalleeName>) -> Result<AppliedFunction<'context>, CheckError> {
+        self.resolve_function(name.item())
+            .map_err(|kind: CheckErrorKind| kind.at(name.span()))
+    }
+
     fn enter_call<'tree>(
         &mut self,
-        function: &'tree Spanned<FunctionName>,
+        function: &'tree Spanned<CalleeName>,
         argument_count: usize,
         span: Span,
     ) -> Result<PendingExpression<'tree, 'context>, CheckError> {
-        let signature_table: &'context SignatureTable = self.signature_table;
         let argument_count: Arity = Arity::of(argument_count);
-        let Some(signature): Option<&FunctionSignature> = signature_table.get(function.item()) else {
-            let builtin: Builtin = Builtin::from_name(function.item())
-                .ok_or_else(|| self.uncallable(function.item()).at(function.span()))?;
-            CheckErrorKind::require_argument_count(
-                || ArgumentRecipient::Call(Callee::Builtin(builtin)),
-                builtin.arity(),
-                argument_count,
-            )
+        let applied: AppliedFunction<'context> = self.resolve_applied(function)?;
+        applied
+            .require_argument_count(argument_count)
             .map_err(|kind: CheckErrorKind| kind.at(span))?;
-            return Ok(PendingExpression::Operation(builtin));
-        };
-        let parameter_count: Arity = Arity::of(signature.parameters().len());
-        CheckErrorKind::require_argument_count(
-            || ArgumentRecipient::Call(Callee::Function(function.item().clone())),
-            parameter_count,
-            argument_count,
-        )
-        .map_err(|kind: CheckErrorKind| kind.at(span))?;
-        Ok(PendingExpression::Call {
-            function: function.item(),
-            signature,
+        Ok(match applied {
+            AppliedFunction::Defined { name, signature } => PendingExpression::Call {
+                function: name,
+                signature,
+            },
+            AppliedFunction::Builtin(builtin) => PendingExpression::Operation(builtin),
+            AppliedFunction::Collection(collection_function) => PendingExpression::Collection(collection_function),
         })
-    }
-
-    /// Why there is no function of this name to call.
-    fn uncallable(&self, name: &FunctionName) -> CheckErrorKind {
-        if name == self.function_name {
-            CheckErrorKind::Recursion(name.clone())
-        } else {
-            CheckErrorKind::UnknownFunction(name.clone())
-        }
     }
 
     fn enter_construct<'tree>(
@@ -263,7 +364,13 @@ impl<'context> BodyChecker<'context> {
         frame.child_type_ids.push(type_id);
         let span: Span = frame.children[index].span();
         match &mut frame.pending {
-            PendingExpression::FieldAccess(_) | PendingExpression::Operation(_) => Ok(()),
+            PendingExpression::FieldAccess(_)
+            | PendingExpression::Operation(_)
+            | PendingExpression::Collection(_)
+            | PendingExpression::OptionSome
+            | PendingExpression::Map { .. }
+            | PendingExpression::Fold { .. } => Ok(()),
+            PendingExpression::List => self.lookup.expect_type(type_id, frame.child_type_ids[0], span),
             PendingExpression::Call { signature, .. } => {
                 let parameter: &ParameterDefinition = &signature.parameters()[index];
                 self.lookup.expect_type(type_id, parameter.type_id(), span)
@@ -378,7 +485,7 @@ impl<'context> BodyChecker<'context> {
                 let return_type_id: TypeId = signature.return_type_id();
                 let argument_count: Arity = Arity::of(frame.child_type_ids.len());
                 self.push(
-                    NodeSpec::function_call(function.clone(), return_type_id, argument_count),
+                    NodeSpec::function_call(function, return_type_id, argument_count),
                     frame.span,
                 );
                 Ok(return_type_id)
@@ -390,7 +497,64 @@ impl<'context> BodyChecker<'context> {
                 );
                 Ok(constructor.type_id())
             }
-            PendingExpression::Operation(builtin) => self.leave_operation(builtin, &frame.child_type_ids, frame.span),
+            PendingExpression::Operation(builtin) => {
+                let result_type_id: TypeId = self
+                    .type_operation(builtin, &frame.child_type_ids)
+                    .map_err(|kind: CheckErrorKind| kind.at(frame.span))?;
+                self.push(NodeSpec::builtin_call(builtin, result_type_id), frame.span);
+                Ok(result_type_id)
+            }
+            PendingExpression::Collection(function) => {
+                let result_type_id: TypeId = self
+                    .type_collection_call(function, &frame.child_type_ids)
+                    .map_err(|kind: CheckErrorKind| kind.at(frame.span))?;
+                let argument_count: Arity = Arity::of(frame.child_type_ids.len());
+                self.push(
+                    NodeSpec::collection_call(function, result_type_id, argument_count),
+                    frame.span,
+                );
+                Ok(result_type_id)
+            }
+            PendingExpression::List => {
+                let type_id: TypeId = self.lookup.list_of(frame.child_type_ids[0]);
+                let element_count: Arity = Arity::of(frame.child_type_ids.len());
+                self.push(NodeSpec::list(type_id, element_count), frame.span);
+                Ok(type_id)
+            }
+            PendingExpression::OptionSome => {
+                let type_id: TypeId = self.lookup.option_of(frame.child_type_ids[0]);
+                let constructor_kind: ConstructorKind = ConstructorKind::Variant(OptionVariant::Some.index());
+                self.push(NodeSpec::construct(constructor_kind, type_id, Arity::ONE), frame.span);
+                Ok(type_id)
+            }
+            PendingExpression::Map {
+                function,
+                function_span,
+            } => {
+                let collection_span: Span = frame.children[0].span();
+                self.leave_map(
+                    &function,
+                    function_span,
+                    frame.child_type_ids[0],
+                    collection_span,
+                    frame.span,
+                )
+            }
+            PendingExpression::Fold {
+                kind,
+                function,
+                function_span,
+            } => {
+                let collection_span: Span = frame.children[1].span();
+                self.leave_fold(
+                    kind,
+                    &function,
+                    function_span,
+                    &frame.child_type_ids,
+                    collection_span,
+                    frame.span,
+                )
+            }
             PendingExpression::Let(bindings) => {
                 let body_type_id: TypeId = frame.child_type_ids[bindings.len()];
                 for binding in bindings.iter().rev() {
@@ -435,7 +599,7 @@ impl<'context> BodyChecker<'context> {
     ) -> Result<TypeId, CheckError> {
         let instance_kind: Arc<TypeKind> = self.lookup.kind_of(instance_type_id);
         let TypeKind::Struct(definition) = &*instance_kind else {
-            return Err(CheckErrorKind::NotAStruct(instance_kind.name()).at(instance_span));
+            return Err(CheckErrorKind::NotAStruct(self.lookup.spell(instance_type_id)).at(instance_span));
         };
         let Some((field_index, found)): Option<(FieldIndex, &FieldDef)> = definition.field(field.item()) else {
             let kind: CheckErrorKind = CheckErrorKind::UnknownField {
@@ -448,26 +612,132 @@ impl<'context> BodyChecker<'context> {
         Ok(found.type_id())
     }
 
-    fn leave_operation(
-        &mut self,
-        builtin: Builtin,
+    /// The type that `builtin` gives for operands of the types `operand_type_ids`, of which there are as many as it
+    /// takes.
+    fn type_operation(&self, builtin: Builtin, operand_type_ids: &[TypeId]) -> Result<TypeId, CheckErrorKind> {
+        BuiltinSignature::result_type_of(builtin, operand_type_ids, self.lookup).ok_or_else(|| {
+            self.invalid_operands(
+                Callee::Builtin(builtin),
+                BuiltinSignature::describe_operands(builtin),
+                operand_type_ids,
+            )
+        })
+    }
+
+    fn type_collection_call(
+        &self,
+        function: CollectionFunction,
         operand_type_ids: &[TypeId],
+    ) -> Result<TypeId, CheckErrorKind> {
+        CollectionSignature::result_type_of(function, operand_type_ids, self.lookup).ok_or_else(|| {
+            self.invalid_operands(
+                Callee::Collection(function),
+                CollectionSignature::describe_operands(function),
+                operand_type_ids,
+            )
+        })
+    }
+
+    fn invalid_operands(
+        &self,
+        function: Callee,
+        requirement: &'static str,
+        operand_type_ids: &[TypeId],
+    ) -> CheckErrorKind {
+        CheckErrorKind::InvalidOperands {
+            function,
+            requirement,
+            found: operand_type_ids
+                .iter()
+                .map(|&type_id: &TypeId| self.lookup.spell(type_id))
+                .collect(),
+        }
+    }
+
+    /// The type of the result of `function` when `map` or `fold` gives it arguments of the types `argument_type_ids`.
+    /// Anything wrong is reported at `span`, where the function is named.
+    fn type_application(
+        &self,
+        function: &AppliedFunction<'_>,
+        argument_type_ids: &[TypeId],
         span: Span,
     ) -> Result<TypeId, CheckError> {
-        let Some(result_type_id): Option<TypeId> =
-            BuiltinSignature::result_type_of(builtin, operand_type_ids, self.lookup)
-        else {
-            let kind: CheckErrorKind = CheckErrorKind::InvalidOperands {
-                builtin,
-                found: operand_type_ids
-                    .iter()
-                    .map(|&type_id: &TypeId| self.lookup.name_of(type_id))
-                    .collect(),
-            };
-            return Err(kind.at(span));
+        function
+            .require_argument_count(Arity::of(argument_type_ids.len()))
+            .map_err(|kind: CheckErrorKind| kind.at(span))?;
+        match function {
+            AppliedFunction::Defined { signature, .. } => {
+                for (&argument_type_id, parameter) in argument_type_ids.iter().zip(signature.parameters()) {
+                    self.lookup.expect_type(argument_type_id, parameter.type_id(), span)?;
+                }
+                Ok(signature.return_type_id())
+            }
+            &AppliedFunction::Builtin(builtin) => self
+                .type_operation(builtin, argument_type_ids)
+                .map_err(|kind: CheckErrorKind| kind.at(span)),
+            &AppliedFunction::Collection(collection_function) => self
+                .type_collection_call(collection_function, argument_type_ids)
+                .map_err(|kind: CheckErrorKind| kind.at(span)),
+        }
+    }
+
+    fn not_iterable(&self, form: SpecialForm, requirement: &'static str, type_id: TypeId) -> CheckErrorKind {
+        CheckErrorKind::NotIterable {
+            form,
+            requirement,
+            found: self.lookup.spell(type_id),
+        }
+    }
+
+    fn leave_map(
+        &mut self,
+        function: &AppliedFunction<'_>,
+        function_span: Span,
+        collection_type_id: TypeId,
+        collection_span: Span,
+        span: Span,
+    ) -> Result<TypeId, CheckError> {
+        let TypeKind::List(element_type_id) = *self.lookup.kind_of(collection_type_id) else {
+            let kind: CheckErrorKind = self.not_iterable(SpecialForm::ListMap, "a `List`", collection_type_id);
+            return Err(kind.at(collection_span));
         };
-        self.push(NodeSpec::builtin_call(builtin, result_type_id), span);
-        Ok(result_type_id)
+        let result_type_id: TypeId = self.type_application(function, &[element_type_id], function_span)?;
+        let type_id: TypeId = self.lookup.list_of(result_type_id);
+        self.push(NodeSpec::map(function.callee(), type_id), span);
+        Ok(type_id)
+    }
+
+    /// `child_type_ids` are the types of the initial value and of the collection.
+    fn leave_fold(
+        &mut self,
+        kind: FoldKind,
+        function: &AppliedFunction<'_>,
+        function_span: Span,
+        child_type_ids: &[TypeId],
+        collection_span: Span,
+        span: Span,
+    ) -> Result<TypeId, CheckError> {
+        let [accumulator_type_id, collection_type_id]: [TypeId; 2] = [child_type_ids[0], child_type_ids[1]];
+        let argument_type_ids: Vec<TypeId> = match (kind, &*self.lookup.kind_of(collection_type_id)) {
+            (FoldKind::List, &TypeKind::List(element)) | (FoldKind::Set, &TypeKind::Set(element)) => {
+                vec![accumulator_type_id, element]
+            }
+            (FoldKind::Map, &TypeKind::Map(key, value)) => vec![accumulator_type_id, key, value],
+            _ => {
+                let requirement: &'static str = match kind {
+                    FoldKind::List => "a `List`",
+                    FoldKind::Set => "a `Set`",
+                    FoldKind::Map => "a `Map`",
+                };
+                let error: CheckErrorKind = self.not_iterable(kind.form(), requirement, collection_type_id);
+                return Err(error.at(collection_span));
+            }
+        };
+        let result_type_id: TypeId = self.type_application(function, &argument_type_ids, function_span)?;
+        self.lookup
+            .expect_type(result_type_id, accumulator_type_id, function_span)?;
+        self.push(NodeSpec::fold(function.callee(), accumulator_type_id), span);
+        Ok(accumulator_type_id)
     }
 }
 
@@ -494,11 +764,16 @@ mod tests {
                     NodeKind::Variable(name) => name.to_string(),
                     NodeKind::Call(Callee::Builtin(builtin)) => builtin.to_string(),
                     NodeKind::Call(Callee::Function(name)) => format!("call {name}"),
+                    NodeKind::Call(Callee::Collection(function)) => function.to_string(),
                     NodeKind::Let(name) => format!("let {name}"),
                     NodeKind::If => String::from("if"),
                     NodeKind::Construct(_) => String::from("construct"),
                     NodeKind::FieldAccess(_) => String::from("field"),
                     NodeKind::Match(patterns) => format!("match {}", patterns.len()),
+                    NodeKind::List => String::from("list"),
+                    NodeKind::Empty => String::from("empty"),
+                    NodeKind::Map(callee) => format!("map {callee}"),
+                    NodeKind::Fold(callee) => format!("fold {callee}"),
                 })
                 .collect()
         }
@@ -697,5 +972,185 @@ mod tests {
         );
         let module: Module = Checker::accept(&source);
         assert_eq!(module.functions()[0].body().node_refs().len(), 5 * DEPTH + 1);
+    }
+
+    #[test]
+    fn test_collection_forms_become_nodes() {
+        let module: Module = Checker::accept(
+            "(function double ((x Int32)) Int32 (* x 2i32))
+             (function f () Word64 (List::size (List::fold List::append (empty (List Int32)) (List::map double (list 1i32)))))",
+        );
+        assert_eq!(
+            BodyChecker::shape(&module),
+            [
+                "empty",
+                "literal",
+                "list",
+                "map double",
+                "fold List::append",
+                "List::size"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_collections_and_options_are_built() {
+        for (return_type, body) in [
+            ("(List Int32)", "(list 1i32)"),
+            ("(List (List Int32))", "(list (list 1i32 2i32) (empty (List Int32)))"),
+            ("(List Int32)", "(empty (List Int32))"),
+            ("(Set Char)", "(empty (Set Char))"),
+            ("(Map Char Bool)", "(empty (Map Char Bool))"),
+            ("(Option Int32)", "(Option::Some 1i32)"),
+            ("(Option (List Char))", "(Option::None (List Char))"),
+        ] {
+            Checker::accept(&format!("(function f () {return_type} {body})"));
+        }
+    }
+
+    #[test]
+    fn test_wrong_collections_and_options_are_rejected() {
+        for (source, message) in [
+            (
+                "(function f () Void (list 1i32 'a'))",
+                "1:32: Expected type `Int32`, found `Char`",
+            ),
+            (
+                "(function f () Void (empty (Option Int32)))",
+                "1:28: `(empty Type)` needs a `List`, `Map`, or `Set` type, found `(Option Int32)`",
+            ),
+            (
+                "(function f () Void (empty A))",
+                "1:28: Type `A` is not defined at this point",
+            ),
+            (
+                "(function f () Void (Option::None A))",
+                "1:35: Type `A` is not defined at this point",
+            ),
+            (
+                "(function f () Void (Option::Other))",
+                "1:22: Enum `Option` has no variant `Other`",
+            ),
+            (
+                "(function f () Void (List::Other))",
+                "1:22: `List` is not an enum, so it has no variants",
+            ),
+            (
+                "(function list-of () Void (List))",
+                "1:28: Constructor `List` is not defined at this point",
+            ),
+        ] {
+            assert_eq!(Checker::reject(source), message);
+        }
+    }
+
+    #[test]
+    fn test_options_are_matched() {
+        Checker::accept(
+            "(function f ((o (Option (Option Int32)))) Int32
+               (match o
+                 ((Option::Some (Option::Some x)) x)
+                 ((Option::Some (Option::None)) 1i32)
+                 ((Option::None) 2i32)))",
+        );
+        for (source, message) in [
+            (
+                "(function f ((o (Option Int32))) Int32 (match o ((Option::Some x) x)))",
+                "1:40: The `match` does not cover every case, for example `Option::None`",
+            ),
+            (
+                "(function f ((n Int32)) Int32 (match n ((Option::None) n)))",
+                "1:42: `Option::None` matches an `Option`, but the value has type `Int32`",
+            ),
+        ] {
+            assert_eq!(Checker::reject(source), message);
+        }
+    }
+
+    #[test]
+    fn test_map_and_fold_take_the_name_of_a_function() {
+        Checker::accept(
+            "(function double ((x Int32)) Int32 (* x 2i32))
+             (function count ((sum Int32) (key Char) (value Int32)) Int32 (+ sum value))
+             (function f ((xs (List Int32)) (s (Set Int32)) (m (Map Char Int32)) (flags (List Bool))) Int32
+               (let ((doubled (List::map double xs)))
+                 (let ((summed (List::fold + 0i32 doubled))
+                       (all (List::fold and true flags)))
+                   (let ((of-set (Set::fold + summed s))
+                         (appended (Set::fold List::append (empty (List Int32)) s)))
+                     (Map::fold count of-set m)))))",
+        );
+        Checker::accept("(function f ((xs (List (Set Char)))) (List Word64) (List::map Set::size xs))");
+    }
+
+    #[test]
+    fn test_wrong_uses_of_map_and_fold_are_rejected() {
+        const HEAD: &str = "(function one ((x Int32)) Int32 x) (function f ((xs (List Int32)) (s (Set Int32))) Void ";
+        for (body, message) in [
+            ("(List::map one s)", "`List::map` needs a `List`, found `(Set Int32)`"),
+            ("(List::fold + 0i32 1i32)", "`List::fold` needs a `List`, found `Int32`"),
+            (
+                "(List::fold + 0i32 s)",
+                "`List::fold` needs a `List`, found `(Set Int32)`",
+            ),
+            (
+                "(Set::fold + 0i32 xs)",
+                "`Set::fold` needs a `Set`, found `(List Int32)`",
+            ),
+            ("(Map::fold + 0i32 s)", "`Map::fold` needs a `Map`, found `(Set Int32)`"),
+            (
+                "(List::map missing xs)",
+                "Function `missing` is not defined at this point",
+            ),
+            (
+                "(List::map f xs)",
+                "Function `f` calls itself, but recursion is not supported",
+            ),
+            (
+                "(List::map list xs)",
+                "`list` cannot be given to `List::map` or to a `fold`",
+            ),
+            (
+                "(List::fold empty 0i32 xs)",
+                "`empty` cannot be given to `List::map` or to a `fold`",
+            ),
+            ("(List::map + xs)", "expected 2, found 1"),
+            ("(List::map List::concat xs)", "expected 2, found 1"),
+            ("(List::fold one 0i32 xs)", "expected 1, found 2"),
+            ("(List::fold Set::insert 0i32 xs)", "`Set::insert` needs "),
+            ("(List::map not xs)", "`not` needs "),
+            ("(List::fold + 0u8 xs)", "`+` needs "),
+            ("(List::fold < true xs)", "`<` needs "),
+            ("(List::map one (list 'a'))", "Expected type `Int32`, found `Char`"),
+        ] {
+            let actual: String = Checker::reject(&format!("{HEAD}{body})"));
+            assert!(actual.contains(message), "{body}: {actual}");
+        }
+    }
+
+    #[test]
+    fn test_the_result_of_fold_must_have_the_type_of_the_initial_value() {
+        let message: String = Checker::reject(
+            "(function g ((a Int32) (x Int32)) Bool true)
+             (function f ((xs (List Int32))) Int32 (List::fold g 0i32 xs))",
+        );
+        assert!(message.ends_with("Expected type `Int32`, found `Bool`"), "{message}");
+    }
+
+    #[test]
+    fn test_names_of_functions_on_collections_are_free_without_their_type() {
+        for name in ["size", "get", "insert", "map", "fold"] {
+            Checker::accept(&format!("(function {name} () Void ())"));
+        }
+    }
+
+    #[test]
+    fn test_built_in_names_cannot_be_redefined() {
+        for name in ["list", "empty"] {
+            assert_eq!(
+                Checker::reject(&format!("(function {name} () Void (empty (List Int32)))")),
+                format!("1:11: `{name}` is a built-in function and cannot be defined again")
+            );
+        }
     }
 }

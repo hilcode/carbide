@@ -10,6 +10,7 @@
 mod body;
 mod builtin_signature;
 mod checker;
+mod collection_signature;
 mod constructor;
 mod coverage;
 mod error;

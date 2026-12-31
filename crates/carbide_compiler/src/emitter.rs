@@ -1,8 +1,9 @@
 use carbide_tree::NodePosition;
+use carbide_types::CollectionFunction;
 use carbide_types::{Arity, PartIndex, VariantIndex};
 use carbide_vm::{
     BuiltinOperation, CallRequirement, ConstantIndex, EndedFunction, FrameLayout, FunctionIndex, JumpKind, LocalSlot,
-    OpCode, OpenFunction, OpenJump, StackLimit, Value,
+    LoopStart, OpCode, OpenFunction, OpenJump, StackLimit, Value,
 };
 
 /// What an instruction pushes once it has popped its operands.
@@ -10,6 +11,8 @@ use carbide_vm::{
 enum Pushed {
     Nothing,
     Value,
+    /// The key and value of an entry of a map.
+    Entry,
 }
 
 /// Appends the instructions of one function, and keeps track of how much of the stacks they use.
@@ -49,20 +52,50 @@ impl<'program, 'function> Emitter<'program, 'function> {
         self.function.emit_builtin(operation, node);
     }
 
-    pub(crate) fn make_struct(&mut self, field_count: Arity) {
-        self.append(OpCode::MakeStruct(field_count), field_count, Pushed::Value);
+    /// Appends the making of a struct, which evaluates the node at `node` of the function's body.
+    pub(crate) fn make_struct(&mut self, field_count: Arity, node: NodePosition) {
+        self.record_effect(field_count, Pushed::Value);
+        self.function.emit_struct(field_count, node);
     }
 
-    pub(crate) fn make_enum(&mut self, variant_index: VariantIndex, payload_count: Arity) {
-        let instruction: OpCode = OpCode::MakeEnum {
-            variant_index,
-            payload_count,
-        };
-        self.append(instruction, payload_count, Pushed::Value);
+    /// Like `make_struct`, for an enum value.
+    pub(crate) fn make_enum(&mut self, variant_index: VariantIndex, payload_count: Arity, node: NodePosition) {
+        self.record_effect(payload_count, Pushed::Value);
+        self.function.emit_enum(variant_index, payload_count, node);
     }
 
     pub(crate) fn get_field(&mut self, part_index: PartIndex) {
         self.append(OpCode::GetField(part_index), Arity::ONE, Pushed::Value);
+    }
+
+    /// Like `make_struct`, for a list.
+    pub(crate) fn make_list(&mut self, element_count: Arity, node: NodePosition) {
+        self.record_effect(element_count, Pushed::Value);
+        self.function.emit_list(element_count, node);
+    }
+
+    /// Appends the application of `operation`, which evaluates the node at `node` of the function's body.
+    pub(crate) fn call_collection(&mut self, function: CollectionFunction, node: NodePosition) {
+        self.record_effect(function.arity(), Pushed::Value);
+        self.function.emit_collection(function, node);
+    }
+
+    /// Appends the removal of the first element of the list or set in `slot`, which pushes it.
+    pub(crate) fn take_first_element(&mut self, slot: LocalSlot) {
+        self.append(OpCode::TakeFirst(slot), Arity::NONE, Pushed::Value);
+    }
+
+    /// Appends the removal of the first entry of the map in `slot`, which pushes its key and value.
+    pub(crate) fn take_first_entry(&mut self, slot: LocalSlot) {
+        self.append(OpCode::TakeFirst(slot), Arity::NONE, Pushed::Entry);
+    }
+
+    pub(crate) fn start_loop(&self) -> LoopStart<'function> {
+        self.function.start_loop()
+    }
+
+    pub(crate) fn jump_back(&mut self, loop_start: LoopStart<'function>) {
+        self.function.emit_jump_back(loop_start);
     }
 
     pub(crate) fn emit_return(&mut self) {
@@ -91,6 +124,7 @@ impl<'program, 'function> Emitter<'program, 'function> {
         self.temporary_count = match pushed {
             Pushed::Nothing => remaining,
             Pushed::Value => remaining + 1,
+            Pushed::Entry => remaining + 2,
         };
         self.peak = self.peak.including_values(self.temporary_count);
     }
@@ -175,7 +209,7 @@ mod tests {
         let limit: StackLimit = Emitter::limit_of(ProgramBuilder::new(), |emitter: &mut Emitter<'_, '_>| {
             emitter.push_constants(2);
             emitter.call_builtin(add, NodePosition::at(2));
-            emitter.make_struct(Arity::ONE);
+            emitter.make_struct(Arity::ONE, NodePosition::at(3));
             emitter.push_constants(1);
         });
         assert_eq!(limit, StackLimit::new(2, 1));

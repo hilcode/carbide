@@ -1,10 +1,11 @@
 use crate::address::{ConstantIndex, FunctionIndex, InstructionAddress, JumpOffset, LocalSlot};
+use crate::collection::CollectionCall;
 use crate::error::{ExecutionError, VmError};
 use crate::opcode::OpCode;
 use crate::operation::BuiltinOperation;
 use crate::value::Value;
 use carbide_tree::NodePosition;
-use carbide_types::{Arity, FunctionName, NodeLocation, VariantIndex};
+use carbide_types::{Arity, CollectionFunction, FunctionName, NodeLocation, VariantIndex};
 use std::marker::PhantomData;
 
 /// The most that running something can put on the stacks of the VM: values on the operand stack, which holds the
@@ -131,6 +132,8 @@ pub enum JumpKind {
     IfFalse,
     /// Pops an enum value, and jumps unless it is this variant.
     UnlessVariant(VariantIndex),
+    /// Pops a collection, and jumps if it is empty.
+    IfEmpty,
 }
 
 impl JumpKind {
@@ -139,7 +142,7 @@ impl JumpKind {
     pub const fn popped(self) -> Arity {
         match self {
             Self::Always => Arity::NONE,
-            Self::IfFalse | Self::UnlessVariant(_) => Arity::ONE,
+            Self::IfFalse | Self::UnlessVariant(_) | Self::IfEmpty => Arity::ONE,
         }
     }
 
@@ -148,6 +151,7 @@ impl JumpKind {
             Self::Always => OpCode::Jump(offset),
             Self::IfFalse => OpCode::BranchIfFalse(offset),
             Self::UnlessVariant(variant_index) => OpCode::JumpUnlessVariant { variant_index, offset },
+            Self::IfEmpty => OpCode::JumpIfEmpty(offset),
         }
     }
 }
@@ -162,6 +166,13 @@ type FunctionBrand<'function> = PhantomData<fn(&'function ()) -> &'function ()>;
 pub struct OpenJump<'function> {
     address: InstructionAddress,
     kind: JumpKind,
+    function: FunctionBrand<'function>,
+}
+
+/// Where a loop starts, for the jump that repeats it.
+#[derive(Debug)]
+pub struct LoopStart<'function> {
+    address: InstructionAddress,
     function: FunctionBrand<'function>,
 }
 
@@ -230,6 +241,28 @@ impl EmittedBuiltin {
     }
 }
 
+/// The operation of a `CallCollection` instruction. Only `ProgramBuilder::emit_collection` makes one, so every
+/// instruction that can fail has its node recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmittedCollection(CollectionFunction);
+
+impl EmittedCollection {
+    pub(crate) const fn function(self) -> CollectionFunction {
+        self.0
+    }
+}
+
+/// The number of parts of an instruction that builds a value. Only `ProgramBuilder` makes one, so every instruction that
+/// can fail has its node recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmittedConstruction(Arity);
+
+impl EmittedConstruction {
+    pub(crate) const fn part_count(self) -> Arity {
+        self.0
+    }
+}
+
 /// The function of a `CallFunction` instruction. Without the `test-support` feature only `OpenFunction::emit_call`
 /// makes one, so whoever emits a call is told what it needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,10 +321,59 @@ impl<'function> OpenFunction<'_, 'function> {
     /// Appends the instruction that applies `operation`, which evaluates the node at `node` of the function's body.
     pub fn emit_builtin(&mut self, operation: BuiltinOperation, node: NodePosition) {
         if operation.can_fail() {
-            let address: InstructionAddress = self.builder.next_address();
-            self.builder.failure_sites.push(FailureSite { address, node });
+            self.record_failure_site(node);
         }
         self.emit(OpCode::CallBuiltin(EmittedBuiltin(operation)));
+    }
+
+    /// Like `emit_builtin`, for a built-in function on collections.
+    pub fn emit_collection(&mut self, function: CollectionFunction, node: NodePosition) {
+        if CollectionCall::can_fail(function) {
+            self.record_failure_site(node);
+        }
+        self.emit(OpCode::CallCollection(EmittedCollection(function)));
+    }
+
+    /// Appends the instruction that makes a struct, which evaluates the node at `node` of the function's body.
+    pub fn emit_struct(&mut self, field_count: Arity, node: NodePosition) {
+        self.record_failure_site(node);
+        self.emit(OpCode::MakeStruct(EmittedConstruction(field_count)));
+    }
+
+    /// Like `emit_struct`, for an enum value.
+    pub fn emit_enum(&mut self, variant_index: VariantIndex, payload_count: Arity, node: NodePosition) {
+        self.record_failure_site(node);
+        self.emit(OpCode::MakeEnum {
+            variant_index,
+            payload_count: EmittedConstruction(payload_count),
+        });
+    }
+
+    /// Like `emit_struct`, for a list.
+    pub fn emit_list(&mut self, element_count: Arity, node: NodePosition) {
+        self.record_failure_site(node);
+        self.emit(OpCode::MakeList(EmittedConstruction(element_count)));
+    }
+
+    /// Records that the next instruction to be emitted can fail while it evaluates `node`.
+    fn record_failure_site(&mut self, node: NodePosition) {
+        let address: InstructionAddress = self.builder.next_address();
+        self.builder.failure_sites.push(FailureSite { address, node });
+    }
+
+    /// Marks the next instruction to be emitted as the start of a loop.
+    #[must_use]
+    pub fn start_loop(&self) -> LoopStart<'function> {
+        LoopStart {
+            address: self.builder.next_address(),
+            function: PhantomData,
+        }
+    }
+
+    /// Appends the jump back to `loop_start`.
+    pub fn emit_jump_back(&mut self, loop_start: LoopStart<'function>) {
+        let offset: JumpOffset = self.builder.next_address().offset_back_to(loop_start.address);
+        self.emit(OpCode::JumpBack(offset));
     }
 
     /// Appends a jump whose target is not known yet.

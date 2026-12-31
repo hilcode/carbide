@@ -1,3 +1,4 @@
+use crate::value::ValueLimit;
 use carbide_types::NodeLocation;
 use thiserror::Error;
 
@@ -10,6 +11,8 @@ pub enum VmError {
     NegativeSquareRoot,
     #[error("Integer overflow")]
     IntegerOverflow,
+    #[error("A value would hold more than {0} values")]
+    ValueTooLarge(ValueLimit),
 }
 
 /// A `VmError`, and the node whose evaluation caused it.

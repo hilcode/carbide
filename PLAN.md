@@ -81,7 +81,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Static computation of maximum call depth and operand stack size.
   - Checked arithmetic and `VmError` handling (no gas yet).
 - **Expected Outcomes**:
-  - Compilation is linear: a function compiles to at most 4 instructions per AST node and pattern node, plus its `Return`.
+  - Compilation is linear: a function compiles to at most 4 instructions per AST node and pattern node, plus its `Return` (8 for a `map` or `fold` node, added with Milestone 6).
   - Division or modulo by zero, `sqrt` of a negative number, and integer overflow return a `VmError` instead of panicking.
   - Stacks preallocated to the computed sizes never grow during execution.
   - Unit tests, written as `.cb` source, verifying arithmetic, control flow, function calls, and pattern matching across zero, single, and nested execution paths.
@@ -107,14 +107,22 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 
 - **Decisions** (made before starting; see DESIGN.md §3.8):
   - Collections are built-in type constructors, not user-defined generics. Each instantiation, such as `(List Float64)`, is monomorphized to a ground `TypeId`.
-  - The types are `(List T)`, `(Map K V)`, `(Set T)`, and `(Option T)`. `Map` and `Set` are ordered trees (`imbl::OrdMap`, `imbl::OrdSet`), so iteration is deterministic. Keys of any type are allowed; floats are ordered by `total_cmp`, except that `-0.0` and `0.0` are the same key, as they are to `==`.
+  - The types are `(List T)`, `(Map K V)`, `(Set T)`, and `(Option T)`. `Map` and `Set` are ordered trees (`imbl::OrdMap`, `imbl::OrdSet`), so iteration is deterministic. Keys of any type are allowed; floats are ordered by `total_cmp`, except for `NaN`s (see below).
   - Tuples are not part of the language yet. `Vector` is dropped: `List` is the one persistent sequence, and a cons list can be reconsidered when recursion arrives.
-  - Operations that can find nothing (`get`, `first`, `last`) return `Option`; no new `VmError` is needed.
+  - Operations that can find nothing (`List::get`, `Map::get`, `List::first`, `List::last`) return `Option`; no new `VmError` is needed.
+- **Decisions** (made while implementing; see DESIGN.md §3.7 and §6.1):
+  - A value can hold at most 2²⁴ values, counting nested ones, unless the VM is given another limit (`CarbideVm::with_value_limit`), and exceeding that is a `VmError`. It bounds the time that comparing and printing take, which shared parts would otherwise make unlimited.
+  - There is one float zero: the VM turns `-0.0` into `0.0`, so a program cannot tell them apart, as `==` cannot.
+  - All `NaN`s are one key, after every other float. `total_cmp` alone would order them by sign and payload, which a program cannot see.
+  - `List::map` and the `fold`s compile to loops of instructions, with a backward jump. They can name any function or built-in function, but not a special form such as `list`.
+  - `list` and `empty` are recognized by the head of a list and are not keywords, so variables may have these names. Functions may not.
+  - Built-in functions on collections are qualified by their type (`Type::name`), so that no name is overloaded. The operators are the exception.
+  - Dropping, ordering, and printing collections never recurse once per level of nesting.
 - **Scope**:
   - `TypeKind::List`, `Map`, `Set`, and `Option`, interned structurally by the registry: one table from each `TypeKind` to its `TypeId`, under the registry's existing `RwLock`, with a read-lock fast path and a second lookup under the write lock.
   - Type syntax `(List T)`, `(Map K V)`, `(Set T)`, `(Option T)`, and the values `(empty Type)`, `(list element...)`, `(Option::Some value)`, and `(Option::None Type)`.
-  - Built-in operations `size`, `get`, `first`, `last`, `append`, `prepend`, `concat`, `insert`, `remove`, and `contains`, and `match` on `Option::Some` and `Option::None`.
-  - `map` and `fold` taking a statically resolved function name (no `lambda` or function values), executed by loops with direct calls. The named function must be defined before the function that uses it.
+  - Built-in operations `List::size`, `get`, `first`, `last`, `append`, `prepend`, and `concat`; `Map::size`, `get`, `insert`, `remove`, and `contains`; `Set::size`, `insert`, `remove`, and `contains`; and `match` on `Option::Some` and `Option::None`.
+  - `List::map`, `List::fold`, `Set::fold`, and `Map::fold` taking a statically resolved function name (no `lambda` or function values), executed by loops with direct calls. The named function must be defined before the function that uses it.
   - Printing of collections in Carbide syntax.
 - **Expected Outcomes**:
   - Concurrent interning of one type from several threads yields one `TypeId`.
@@ -129,9 +137,10 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Host functions are bound to a program before it runs (`HostRegistry::bind`, which returns a `BoundProgram` that can run only that program), so a missing one, or one registered with another `HostSignature` than the program declares, is an error before the run rather than in the middle of it. The VM checks every result against the width-aware `HostType` of the signature. Host function signatures are limited to primitive types and their new-types until the VM can check structs, enums, and collections. `CarbideVm::execute` binds against an empty registry, so `carbide run` reports host calls as `UnboundHostFunction`.
   - A host function's failure is `VmError::HostFailure` and its panic is `VmError::HostPanic`, both naming the function.
   - `CallHost(u32)` takes its argument count from the program's host function entries instead of carrying it; the entries hold the signature that the module declares.
-  - Host functions can be given to `map` and `fold` like any other function (`MapHost`, `FoldHost`).
+  - Host functions can be given to `map` and `fold` like any other function, by the call inside their loops.
 - **Scope**:
   - `function-host` declarations in the parser and checker.
+  - A `carbide run` command-line option that sets the VM's value limit (`CarbideVm::with_value_limit`).
   - `HostRegistry` for binding native Rust host functions (`OpCode::CallHost`).
   - Read-only context reference passing; the registry is `Send + Sync`.
   - Native panic catching (`std::panic::catch_unwind`) mapped to `VmError::HostPanic`.
@@ -162,7 +171,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 **Focus**: Type-safe AST crossover, mutation, and bloat control (Medium Risk).
 
 - **Decisions** (made while implementing; see DESIGN.md §5.4.1 and §6.2):
-  - Gas is a `Gas` newtype passed per run (`execute_with_gas`); `execute` stays unlimited. One unit per instruction, and one per element that `map` and `fold` go through. `CarbideVm::gas_used` reports the spend of the last run.
+  - Gas is a `Gas` newtype passed per run (`execute_with_gas`); `execute` stays unlimited. One unit per instruction; `map` and `fold` are loops of instructions, so each element that they go through costs gas. `CarbideVm::gas_used` reports the spend of the last run.
   - Valid offspring needs more than matching `TypeId`s: a moved subtree may use `let` or `match` variables that are not visible at its new place. Crossover is a swap that yields two offspring, and it takes a pair only if the free variables of both subtrees are visible, with the same types, at both places (so the union of the two sets, not the sets themselves, must be in scope at each). Mutation generates with every variable visible at the target, including `let` and pattern variables.
   - `Vocabulary::with_functions_of(module, target)` lets generated expressions call the functions of the module and its host functions. Of the module's own functions, only those defined before the one being evolved can be called. Nothing generates `map` or `fold` yet.
   - `Vocabulary::with_types` lets generation build values of the listed types: structs (and field access), every enum variant, new-types, `Option`s, and empty collections. Generated expressions still contain no `let` or `match` and do not take enums apart; seed programs may contain them and they are moved correctly.
@@ -170,6 +179,7 @@ This document outlines the high-level implementation strategy for **Carbide** (`
   - Ephemeral constants exist for the numeric types and `Bool`, drawn from `ConstantRanges` (default -10 to 10). Gaussian perturbation applies to integer constants too, rounded and held within the type.
   - The adaptive gas limit stays what it was when no candidate of a generation succeeded; the median is taken over the successful ones only.
   - Randomness comes from `rand` (`StdRng`, with `rand_distr` for Gaussian noise) behind a seeded `RandomSource`. A seed repeats a run only for one version of `rand`.
+- **To decide**: whether gas should also be charged by the size of the values that an instruction walks, such as a large key. One comparison costs one unit today, however long it takes.
 - **Scope**:
   - $O(1)$ `TypeId` matching subtree crossover and mutation on `AstBuffer` arenas.
   - Restricted operator & terminal set filtering (`allow-operators`, `allow-terminals`) for domain-constrained seeding and mutation (e.g. `and`, `or`, `xor`, `not` and boolean inputs).
@@ -215,13 +225,11 @@ This document outlines the high-level implementation strategy for **Carbide** (`
 
 - **Configurable error widths**: an error shows at most 160 columns of its message and 160 of a source line.
 - **Precompiled bytecode**: a host must be able to ship bytecode and `carbide_vm` without the front end. This needs a serialized form of `Program` with a format version, and validation when one is loaded, because the VM trusts its programs: it panics on an invalid one, and only debug builds check the stack limits. The type information that is needed to read results must be saved with the program, and so must its `SourceMap` if runtime errors are to show where they happened.
-- **Benchmarking the cost of dropping values**: dropping the last copy of a struct or enum value walks the values that it holds, so that deeply nested values are dropped without recursion, and this is done for small flat values too. When the VM benchmarks are written (DESIGN.md §10), measure what this costs, because genetic programming runs a great many evaluations.
+- **Benchmarking the cost of nested values**: every struct, enum, and collection value records how deeply it nests, so that only deeply nested values are dropped with a loop. Making a struct or enum value looks at each of its parts for this. When the VM benchmarks are written (DESIGN.md §10), measure what it costs, because genetic programming runs a great many evaluations.
 - **Recursion** (DESIGN.md §3.7).
 - **Operators on user-defined types**: the built-in functions accept only primitive types, so the operands of a new-type, struct, or enum must be taken apart with `match` first. Decide how operators work on custom types, together with how user code compares them (DESIGN.md §3.7).
 - **Accessors for the parts of syntax nodes**: the number of children of a syntax tree node is only a convention of its `ExpressionKind` (`If` has three, `Let` one for each binding and then the body, `Match` the scrutinee and then one for each arm), so the checker indexes and zips `children()` itself. Accessors that pair each binding with its value and each arm with its body may be worth adding.
 - **A work budget for `match` checking**: the time to check that a `match` is exhaustive and has no unreachable arm can grow exponentially with its size, so a contrived program can keep the checker busy for minutes. A budget that rejects such a `match` as too complex would bound this, but would also change which programs are valid.
-- **Printing large sets and maps**: `ValuePrinter` writes a set or map as nested `insert` forms and rebuilds the whole string for every element, so printing is quadratic in the size of the collection. Writing the opening `(insert ` forms first would make it linear.
-- **Key lookups without cloning**: `get`, `contains`, and `remove` on a map or set clone the key into an `OrderedValue` before looking it up. Borrowed lookup would avoid that, if profiling shows it matters.
 - **Recursive types through collections** (DESIGN.md §3.8): `(struct Node (children (List Node)))` is rejected today.
 - **Type names in rule errors**: `RuleError` shows types as `{:?}` of a `TypeId`, which prints an opaque number. Once a rule comes from a domain file (Milestone 11) and a type registry is at hand, the messages should name the types.
 - **Error handling**: errors in `carbide_ast` and `carbide_types` carry raw values, so a message shows `NodePosition(3)` through `{:?}`. None of these reaches a user of the CLI, so this can wait until rule errors do (Milestone 11). Then decide on one approach: a `Display` for each such value, or errors that the CLI renders with the source span and type names at hand, as for the rule errors below.
